@@ -25,6 +25,7 @@ defmodule Lacuna.Backend.Contract do
     make_booking: "facilities/m_member_make_booking",
     cancel_booking: "facilities/m_cancel_booking/",
     facility_charge_data: "facilities/m_get_facility_charge_data",
+    member_ru_details_v3: "runit/m_get_member_ru_and_gst_details_v3",
     member_ru_details: "runit/m_get_member_ru_and_gst_details/"
   }
 

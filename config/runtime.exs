@@ -47,6 +47,7 @@ watch_windows = %{
 config :lacuna,
   telegram_bot_token: bot_token,
   telegram_group_chat_id: group_chat_id,
+  operator_unit_id: env!("LACUNA_OPERATOR_UNIT_ID", :string, ""),
   operator_email: env!("LACUNA_OPERATOR_EMAIL", :string, nil),
   operator_password: env!("LACUNA_OPERATOR_PASSWORD", :string, nil),
   backend_base_url: env!("LACUNA_BACKEND_BASE_URL", :string, "https://example.invalid/"),

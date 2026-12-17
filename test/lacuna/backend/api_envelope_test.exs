@@ -210,6 +210,41 @@ defmodule Lacuna.Backend.APIEnvelopeTest do
     end)
   end
 
+  test "selected unit must be confirmed by membership, not billing data", %{bypass: bypass} do
+    old = Application.fetch_env(:lacuna, :operator_unit_id)
+
+    on_exit(fn ->
+      case old do
+        {:ok, value} -> Application.put_env(:lacuna, :operator_unit_id, value)
+        :error -> Application.delete_env(:lacuna, :operator_unit_id)
+      end
+    end)
+
+    Application.put_env(:lacuna, :operator_unit_id, "a+b")
+    login(bypass, envelope(identity()))
+    stub(bypass, "/community_v2/m_get_dashboard_static_data/", envelope(%{}))
+    path = "/runit/m_get_member_ru_and_gst_details_v3"
+    unit = %{"ru_id" => "a+b"}
+
+    Bypass.stub(bypass, "POST", path, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      assert URI.decode_query(body) == unit
+      data = %{"member_ru_details" => [%{"ru_id" => "other"}, unit]}
+      Plug.Conn.resp(conn, 200, Jason.encode!(envelope(data)))
+    end)
+
+    assert {:ok, %{ru_id: "a+b"}} = API.login("example", "synthetic")
+    stub(bypass, path, envelope(%{"area" => [unit], "member_ru_details" => []}))
+    assert {:error, :booking_unit_unavailable} = API.login("example", "synthetic")
+  end
+
+  test "failed sessions stop reads and writes before sending a request" do
+    error = {:error, {:upstream_system, "403", nil}}
+    assert ^error = API.my_bookings(error)
+    assert ^error = API.facility_availability(error, "court", ~D[2026-12-17])
+    assert ^error = API.make_booking(error, %{})
+  end
+
   defp activated(bypass) do
     stub(bypass, "/community_v2/m_get_dashboard_static_data/", envelope(%{}))
     stub(bypass, "/runit/m_get_member_ru_and_gst_details/", envelope(%{"ru_id" => "unit-test"}))

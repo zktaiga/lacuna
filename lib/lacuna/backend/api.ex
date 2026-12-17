@@ -73,13 +73,23 @@ defmodule Lacuna.Backend.API do
   defp attach_ru_id(%{cookie: cookie} = login_data) when is_binary(cookie) and cookie != "" do
     headers = [{"Cookie", cookie}] ++ Contract.static_headers()
 
+    unit = Application.get_env(:lacuna, :operator_unit_id, "")
+
+    {endpoint, body} =
+      if unit == "" do
+        {:member_ru_details, ""}
+      else
+        {:member_ru_details_v3, URI.encode_query(ru_id: unit)}
+      end
+
     with {:ok, response, ru_headers} <-
-           request(:post, Contract.endpoint(:member_ru_details), "", headers, session: nil),
-         {:ok, data} <- unwrap_response(response) do
+           request(:post, Contract.endpoint(endpoint), body, headers, session: nil),
+         {:ok, data} <- unwrap_response(response),
+         {:ok, id} <- resolve_unit(data, unit) do
       {:ok,
        login_data
        |> Map.put(:cookie, merge_cookies(cookie, ru_headers))
-       |> Map.put(:ru_id, find_ru_id(data))
+       |> Map.put(:ru_id, id)
        |> put_cookie_expiry(ru_headers)}
     end
   end
@@ -399,6 +409,7 @@ defmodule Lacuna.Backend.API do
 
   ## Internal
 
+  defp session_headers({:error, _} = error), do: error
   defp session_headers(nil), do: Contract.static_headers()
 
   defp session_headers(%Lacuna.Backend.Session{} = session),
@@ -418,6 +429,8 @@ defmodule Lacuna.Backend.API do
   catch
     :exit, _ -> :ok
   end
+
+  defp request(_, _, _, {:error, _} = error, _), do: error
 
   defp request(method, path, body, headers, opts) do
     # Capture headers and ownership from the same lease, including retries.
@@ -671,6 +684,17 @@ defmodule Lacuna.Backend.API do
 
   defp truncate(b) when is_binary(b), do: String.slice(b, 0, 200)
   defp truncate(other), do: inspect(other) |> String.slice(0, 200)
+
+  defp resolve_unit(data, ""), do: {:ok, find_ru_id(data)}
+
+  # Only an explicit membership can confirm a selected unit, never billing or area data.
+  defp resolve_unit(%{"member_ru_details" => members}, unit) when is_list(members) do
+    if Enum.any?(members, &match?(%{"ru_id" => ^unit}, &1)),
+      do: {:ok, unit},
+      else: {:error, :booking_unit_unavailable}
+  end
+
+  defp resolve_unit(_, _), do: {:error, :booking_unit_unavailable}
 
   defp find_ru_id(%{} = data) do
     cond do

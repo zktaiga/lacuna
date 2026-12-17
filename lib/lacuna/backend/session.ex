@@ -51,7 +51,7 @@ defmodule Lacuna.Backend.Session do
   Returns the current logged-in session, logging in on demand. Raises if
   no credentials have been configured.
   """
-  @spec current!() :: t()
+  @spec current!() :: t() | {:error, term()}
   def current!, do: GenServer.call(__MODULE__, :current!, 30_000)
 
   @doc false
@@ -368,7 +368,10 @@ defmodule Lacuna.Backend.Session do
   defp cache_path, do: Application.get_env(:lacuna, :session_cache_path)
 
   defp cache_context_matches?(data, state) do
-    if data["operator_fingerprint"] == operator_fingerprint(state.email, state.password) and
+    unit = Application.get_env(:lacuna, :operator_unit_id, "")
+
+    if (unit == "" or data["ru_id"] == unit) and
+         data["operator_fingerprint"] == operator_fingerprint(state.email, state.password) and
          data["backend_base_url"] == Contract.base_url() and
          data["backend_client_package"] == Contract.client_package() and
          data["backend_client_build"] == Contract.client_build() do

@@ -238,7 +238,7 @@ defmodule Lacuna.Telegram.Free do
 
       :miss ->
         with {:ok, courts} <- ensure_courts(),
-             session <- Session.current!(),
+             %Session{} = session <- Session.current!(),
              {:ok, raw} <- gather(session, courts, date) do
           filtered =
             Enum.map(raw, fn {court, slots} ->
@@ -430,7 +430,7 @@ defmodule Lacuna.Telegram.Free do
     end
   end
 
-  defp gather(_session, courts, date) do
+  defp gather(session, courts, date) do
     owned =
       case Lacuna.Bookings.upcoming(cached: true) do
         {:ok, list} -> list
@@ -438,8 +438,6 @@ defmodule Lacuna.Telegram.Free do
       end
 
     Enum.reduce_while(courts, {:ok, []}, fn court, {:ok, acc} ->
-      session = Session.current!()
-
       case API.facility_availability(session, court.id, date) do
         {:ok, details} ->
           slots =
