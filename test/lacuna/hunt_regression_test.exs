@@ -15,6 +15,16 @@ defmodule Lacuna.HuntRegressionTest do
     assert plans == [week, week]
   end
 
+  test "a paused wildcard does not widen a restricted plan" do
+    first = ~D[2026-05-07]
+    paused = Hunt.new(%{active?: false, weekdays: []})
+    thu = Hunt.new(%{weekdays: ["Thu"]})
+
+    for hunts <- [[paused, thu], [thu, paused]] do
+      assert Poller.planned_dates(first, 7, hunts) == [first]
+    end
+  end
+
   test "one hunt can yield two distinct candidates, not two copies of one key" do
     hunt = %Hunt{id: "one", mode: :auto_book, after_match: :stop_on_first}
 

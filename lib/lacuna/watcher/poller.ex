@@ -195,7 +195,7 @@ defmodule Lacuna.Watcher.Poller do
 
   @doc false
   def planned_dates(%Date{} = today, lookahead_days, hunts \\ []) do
-    selected_weekdays = hunts |> Enum.flat_map(& &1.weekdays) |> Enum.uniq()
+    selected_weekdays = HuntStore.selected_weekdays(hunts)
 
     for d <- 0..(lookahead_days - 1),
         date = Date.add(today, d),

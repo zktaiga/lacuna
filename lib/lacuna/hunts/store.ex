@@ -52,10 +52,16 @@ defmodule Lacuna.Hunts.Store do
   def finish(%Hunt{claim: token} = claimed, outcome) when is_reference(token),
     do: GenServer.call(__MODULE__, {:finish, claimed, outcome})
 
-  def selected_weekdays do
-    active()
-    |> Enum.flat_map(& &1.weekdays)
-    |> Enum.uniq()
+  # [] means every day, not the empty set. A single unrestricted hunt
+  # therefore wins over any narrower weekday filters in the same snapshot.
+  def selected_weekdays(hunts \\ list()) do
+    active = Enum.filter(hunts, &Hunt.active?/1)
+
+    if Enum.any?(active, &(&1.weekdays == [])) do
+      []
+    else
+      active |> Enum.flat_map(& &1.weekdays) |> Enum.uniq()
+    end
   end
 
   def time_options do
