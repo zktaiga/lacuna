@@ -113,6 +113,8 @@ defmodule Lacuna.Telegram.HuntsView do
   end
 
   defp detail_markup(hunt) do
+    {label, action} = if hunt.active?, do: {"Pause", "pause"}, else: {"Resume", "resume"}
+
     %ExGram.Model.InlineKeyboardMarkup{
       inline_keyboard: [
         [
@@ -137,8 +139,8 @@ defmodule Lacuna.Telegram.HuntsView do
         ],
         [
           %ExGram.Model.InlineKeyboardButton{
-            text: if(hunt.active?, do: "Pause", else: "Resume"),
-            callback_data: "hunt:toggle:#{hunt.id}"
+            text: label,
+            callback_data: "hunt:#{action}:#{hunt.id}"
           },
           %ExGram.Model.InlineKeyboardButton{
             text: "Delete",

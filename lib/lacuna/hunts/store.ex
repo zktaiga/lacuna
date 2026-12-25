@@ -33,6 +33,7 @@ defmodule Lacuna.Hunts.Store do
 
   def rename(id, name), do: update(id, fn h -> %{h | name: name} end)
   def delete(id), do: GenServer.call(__MODULE__, {:delete, id})
+  def activate(id), do: update(id, fn h -> %{h | active?: true} end)
   def deactivate(id), do: update(id, fn h -> %{h | active?: false} end)
   def block(id, reason), do: update(id, fn h -> %{h | blocked_reason: to_string(reason)} end)
   def clear_block(id), do: update(id, fn h -> %{h | blocked_reason: nil} end)
@@ -102,13 +103,19 @@ defmodule Lacuna.Hunts.Store do
         {:reply, {:error, :not_found}, state}
 
       hunt ->
-        updated = hunt |> fun.() |> Hunt.touch()
-        commit(state, Map.put(state, id, updated), {:ok, updated})
+        changed = fun.(hunt)
+        # Repeated controls should save a pending local pause, not revoke an
+        # in-flight claim by inventing a new revision for an unchanged hunt.
+        updated = if changed == hunt, do: hunt, else: Hunt.touch(changed)
+        commit(state, Map.put(state, id, updated), {:ok, updated}, pause_on_error: hunt)
     end
   end
 
   def handle_call({:delete, id}, _from, state) do
-    commit(state, Map.delete(state, id), :ok)
+    case Map.get(state, id) do
+      nil -> {:reply, {:error, :not_found}, state}
+      hunt -> commit(state, Map.delete(state, id), :ok, pause_on_error: hunt)
+    end
   end
 
   def handle_call(:clear_active_booking_blocks, _from, state) do
@@ -132,7 +139,7 @@ defmodule Lacuna.Hunts.Store do
 
     if eligible?(current, hunt, slot) do
       claimed = %{current | claim: make_ref()}
-      commit(state, Map.put(state, hunt.id, claimed), {:ok, claimed}, false)
+      commit(state, Map.put(state, hunt.id, claimed), {:ok, claimed}, wake: false)
     else
       {:reply, {:error, :stale_hunt}, state}
     end
@@ -148,8 +155,7 @@ defmodule Lacuna.Hunts.Store do
 
       # The last successful write already saved `paused`. If rearming fails,
       # keep that same safe state in memory, not a live or orphaned claim.
-      fallback = Map.put(state, claimed.id, paused)
-      commit(fallback, Map.put(state, claimed.id, released), :ok)
+      commit(state, Map.put(state, claimed.id, released), :ok, pause_on_error: paused)
     else
       # A later edit or deletion owns the hunt now.
       {:reply, :superseded, state}
@@ -169,16 +175,25 @@ defmodule Lacuna.Hunts.Store do
   defp recovery_state(%Hunt{claim: nil} = hunt), do: hunt
   defp recovery_state(hunt), do: %{hunt | claim: nil, active?: false}
 
-  defp commit(state, next, reply, wake? \\ true) do
+  defp commit(state, next, reply, opts \\ []) do
     case persist(next) do
       :ok ->
-        if wake?, do: wake_poller()
+        if Keyword.get(opts, :wake, true), do: wake_poller()
         {:reply, reply, next}
 
       {:error, _} ->
         Logger.warning("Could not save hunts")
-        {:reply, {:error, :persistence_failed}, state}
+        {:reply, {:error, :persistence_failed}, pause_locally(state, opts[:pause_on_error])}
     end
+  end
+
+  # A failed edit or deletion must not keep dispatching on the old intent.
+  # This is not a successful save: retry before a restart restores old settings.
+  defp pause_locally(state, nil), do: state
+
+  defp pause_locally(state, hunt) do
+    wake_poller()
+    Map.put(state, hunt.id, Hunt.touch(%{hunt | active?: false}))
   end
 
   defp load do

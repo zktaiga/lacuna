@@ -124,6 +124,30 @@ defmodule Lacuna.HuntDispatchTest do
     refute_received {:notified, _, _}
   end
 
+  test "revoking a claimed hunt before send vetoes the request", %{hunt: hunt} do
+    ctx = %{actor: :hunt_auto_book, hunt_id: hunt.id, hunt: hunt}
+
+    result =
+      Lacuna.Hunts.Action.book(ctx, slot("a"), fn authorize ->
+        assert :ok == authorize.()
+        {:ok, _} = Store.deactivate(hunt.id)
+        authorize.()
+      end)
+
+    assert {:error, :stale_hunt} = result
+    refute Store.get(hunt.id).active?
+  end
+
+  test "a repeated resume does not cancel stop-on-first during a write", %{hunt: hunt} do
+    Process.put(:during_book, fn ->
+      {:ok, _} = Store.activate(hunt.id)
+      {:ok, %{}}
+    end)
+
+    dispatch(hunt, "a")
+    refute Store.get(hunt.id).active?
+  end
+
   test "a completion cannot stop an edited hunt", %{hunt: hunt} do
     Process.put(:during_book, fn ->
       {:ok, _} = Store.set_after_match(hunt.id, :continue)
@@ -294,13 +318,11 @@ defmodule Lacuna.HuntDispatchTest do
     refute Store.get(hunt.id).active?
   end
 
-  test "failed edits, creation and cleanup never change state or acknowledge success", %{
+  test "failed edits pause locally and do not acknowledge success", %{
     hunt: hunt,
     path: path
   } do
-    alias Lacuna.Telegram.Callbacks
     File.mkdir!(path <> ".tmp")
-    refresh = fn -> send(self(), :refresh) end
 
     for result <- [
           Store.deactivate(hunt.id),
@@ -310,23 +332,45 @@ defmodule Lacuna.HuntDispatchTest do
           Store.delete(hunt.id)
         ] do
       assert {:error, :persistence_failed} = result
-      assert {:ack, "Could not save" <> _, true} = Callbacks.hunt_reply(result, refresh)
     end
 
-    refute_received :refresh
-    assert Store.list() == [hunt]
+    assert [%Hunt{active?: false, mode: :auto_book}] = Store.list()
     restart_store()
     assert [%Hunt{active?: true, mode: :auto_book}] = Store.list()
   end
 
-  test "mkdir and rename failures leave the original state unchanged", %{hunt: hunt, path: path} do
+  for change <- [:deactivate, :delete, :set_mode] do
+    test "failed #{change} prevents action even after storage recovers", %{hunt: hunt, path: path} do
+      File.mkdir!(path <> ".tmp")
+
+      result =
+        case unquote(change) do
+          :deactivate -> Store.deactivate(hunt.id)
+          :delete -> Store.delete(hunt.id)
+          :set_mode -> Store.set_mode(hunt.id, :alert_only)
+        end
+
+      assert {:error, :persistence_failed} = result
+      File.rmdir!(path <> ".tmp")
+      refute Store.get(hunt.id).active?
+      dispatch(hunt, "a")
+      dispatch(Store.get(hunt.id), "b")
+      refute_received :inventory
+      refute_received {:attempt, _}
+      assert {:ok, %{active?: false}} = Store.deactivate(hunt.id)
+      restart_store()
+      refute Store.get(hunt.id).active?
+    end
+  end
+
+  test "mkdir and rename failures pause locally without claiming success", %{hunt: hunt, path: path} do
     destination = path <> ".dir"
     File.mkdir!(destination)
 
     for invalid <- [Path.join(path, "hunts.json"), destination, nil] do
       Application.put_env(:lacuna, :hunt_store_path, invalid)
       assert {:error, :persistence_failed} = Store.deactivate(hunt.id)
-      assert Store.get(hunt.id) == hunt
+      refute Store.get(hunt.id).active?
     end
 
     refute File.exists?(destination <> ".tmp")

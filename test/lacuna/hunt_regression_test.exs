@@ -59,7 +59,7 @@ defmodule Lacuna.HuntRegressionTest do
     start_supervised!({Store, []})
     assert Store.get(hunt.id).active?
     result = Store.delete(hunt.id)
-    assert Store.get(hunt.id).active?
+    refute Store.get(hunt.id).active?
     stop_supervised!(Store)
     start_supervised!({Store, []})
     restored = Store.get(hunt.id)
