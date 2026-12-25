@@ -34,6 +34,9 @@ defmodule Lacuna.Telegram.HuntsView do
 
       {:error, :max_active_hunts} ->
         edit(message, "⚠️ You already have the maximum number of active hunts.", list_markup())
+
+      {:error, :persistence_failed} ->
+        edit(message, "⚠️ Could not save the hunt. Nothing was created.", list_markup())
     end
   end
 

@@ -28,6 +28,59 @@ defmodule Lacuna.Plugins.DefaultBookerTest do
     %{bypass: bypass, slot: slot()}
   end
 
+  @tag :tmp_dir
+  test "revocation at the default booker's last inventory read prevents the POST", %{
+    bypass: bypass,
+    slot: slot,
+    tmp_dir: dir
+  } do
+    alias Lacuna.Hunts.Store
+    previous = Application.get_env(:lacuna, :hunt_store_path)
+    Application.put_env(:lacuna, :hunt_store_path, Path.join(dir, "hunts.json"))
+    on_exit(fn -> restore_env(:hunt_store_path, previous) end)
+    start_supervised!(Store)
+    {:ok, hunt} = Store.create_default()
+    {:ok, hunt} = Store.update(hunt.id, &%{&1 | mode: :auto_book, times: []})
+    owner = self()
+
+    Bypass.expect(bypass, fn conn ->
+      case conn.request_path do
+        "/facilities/m_get_my_bookings_v3" ->
+          {:ok, _} = Store.deactivate(hunt.id)
+          send(owner, :revoked)
+
+        "/facilities/m_member_make_booking" ->
+          send(owner, :unexpected_write)
+
+        _ ->
+          :ok
+      end
+
+      route(conn, booking_response: app_error(409, "unavailable"))
+    end)
+
+    ctx = %{actor: :hunt_auto_book, hunt_id: hunt.id, hunt: hunt}
+    assert {:error, :stale_hunt} = DefaultBooker.book(slot, ctx)
+    assert_received :revoked
+    refute_received :unexpected_write
+  end
+
+  test "final authorization can still veto dispatch after acquiring the session lease", %{
+    bypass: bypass
+  } do
+    owner = self()
+
+    Bypass.expect(bypass, fn conn ->
+      if conn.request_path == "/facilities/m_member_make_booking", do: send(owner, :unexpected_write)
+      route(conn, booking_response: app_error(409, "unavailable"))
+    end)
+
+    assert {:error, :stale_hunt} =
+             API.make_booking(Session.current!(), %{}, fn -> {:error, :stale_hunt} end)
+
+    refute_received :unexpected_write
+  end
+
   test "make_booking exposes app-level booking failures", %{bypass: bypass} do
     Bypass.expect(bypass, &route(&1, booking_response: app_error(409, "Already booked")))
 

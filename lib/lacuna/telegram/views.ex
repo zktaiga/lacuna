@@ -164,21 +164,27 @@ defmodule Lacuna.Telegram.Views do
 
   @doc false
   def handle_hunt(hunt, %Slot{} = slot, opts) do
-    if hunt.mode == :auto_book do
-      ctx = %{actor: :hunt_auto_book, hunt_id: hunt.id, hunt: hunt}
-      notify = Keyword.get(opts, :notify, &notify_booking/3)
-      result = Lacuna.Bookings.book(slot, ctx, Keyword.get(opts, :booking_opts, []))
-      notify.(hunt, slot, result)
+    if HuntStore.current?(hunt, slot) do
+      case hunt.mode do
+        :auto_book ->
+          ctx = %{actor: :hunt_auto_book, hunt_id: hunt.id, hunt: hunt}
+          notify = Keyword.get(opts, :notify, &notify_booking/3)
 
-      if match?({:ok, _}, result) do
-        HuntStore.clear_block(hunt.id)
-        stop_hunt_if_needed(hunt)
+          case Lacuna.Bookings.book(slot, ctx, Keyword.get(opts, :booking_opts, [])) do
+            {:error, :stale_hunt} ->
+              :ok
+
+            {:error, reason} = error when reason not in [:hunt_outcome_uncertain, :persistence_failed] ->
+              if HuntStore.current?(hunt, slot), do: notify.(hunt, slot, error)
+
+            result ->
+              notify.(hunt, slot, result)
+          end
+
+        :alert_only ->
+          prepare = Keyword.get(opts, :prepare_alert, &prepare_alert/2)
+          Lacuna.Hunts.Action.alert(hunt, slot, prepare.(hunt, slot))
       end
-    else
-      prepare = Keyword.get(opts, :prepare_alert, &prepare_alert/2)
-      deliver = prepare.(hunt, slot)
-      deliver.()
-      stop_hunt_if_needed(hunt)
     end
   end
 
@@ -194,12 +200,25 @@ defmodule Lacuna.Telegram.Views do
     end
   end
 
-  defp notify_booking(hunt, slot, {:ok, _}) do
+  defp notify_booking(hunt, slot, {:ok, receipt}) do
+    warning = if receipt[:hunt_paused], do: "\nCould not save hunt changes. Hunt paused.", else: ""
+
     ExGram.send_message(
       Access.configured_chat_id(),
-      "✅ *Auto-booked* · #{hunt.name}\n" <> render_slot(slot),
+      "✅ *Auto-booked* · #{hunt.name}\n" <> render_slot(slot) <> warning,
       parse_mode: "Markdown"
     )
+  end
+
+  defp notify_booking(_hunt, slot, {:error, :hunt_outcome_uncertain}) do
+    ExGram.send_message(
+      Access.configured_chat_id(),
+      "⚠️ Booking not confirmed. Check /bookings and /hunts before retrying.\n" <> render_slot(slot)
+    )
+  end
+
+  defp notify_booking(_hunt, _slot, {:error, :persistence_failed}) do
+    ExGram.send_message(Access.configured_chat_id(), "Could not save the hunt. Check /hunts.")
   end
 
   defp notify_booking(hunt, slot, {:error, reason}) do
@@ -212,11 +231,6 @@ defmodule Lacuna.Telegram.Views do
   end
 
   ## Helpers
-
-  defp stop_hunt_if_needed(%{after_match: :stop_on_first} = hunt),
-    do: HuntStore.deactivate(hunt.id)
-
-  defp stop_hunt_if_needed(_hunt), do: :ok
 
   defp format_booking_error(reason), do: Lacuna.Bookings.error_text(reason)
 

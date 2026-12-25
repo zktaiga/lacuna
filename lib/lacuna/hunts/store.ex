@@ -43,6 +43,14 @@ defmodule Lacuna.Hunts.Store do
     |> Enum.filter(&Hunt.matches?(&1, slot))
   end
 
+  # This early check saves unnecessary reads. Only claim/2 authorizes an effect.
+  def current?(%Hunt{} = hunt, slot), do: eligible?(get(hunt.id), hunt, slot)
+
+  def claim(%Hunt{} = hunt, slot), do: GenServer.call(__MODULE__, {:claim, hunt, slot})
+
+  def finish(%Hunt{claim: token} = claimed, outcome) when is_reference(token),
+    do: GenServer.call(__MODULE__, {:finish, claimed, outcome})
+
   def selected_weekdays do
     active()
     |> Enum.flat_map(& &1.weekdays)
@@ -84,10 +92,7 @@ defmodule Lacuna.Hunts.Store do
           after_match: String.to_atom(prefs.hunt.default_after_match)
         })
 
-      new_state = Map.put(state, hunt.id, hunt)
-      persist(new_state)
-      wake_poller()
-      {:reply, {:ok, hunt}, new_state}
+      commit(state, Map.put(state, hunt.id, hunt), {:ok, hunt})
     end
   end
 
@@ -98,33 +103,82 @@ defmodule Lacuna.Hunts.Store do
 
       hunt ->
         updated = hunt |> fun.() |> Hunt.touch()
-        new_state = Map.put(state, id, updated)
-        persist(new_state)
-        wake_poller()
-        {:reply, {:ok, updated}, new_state}
+        commit(state, Map.put(state, id, updated), {:ok, updated})
     end
   end
 
   def handle_call({:delete, id}, _from, state) do
-    new_state = Map.delete(state, id)
-    persist(new_state)
-    wake_poller()
-    {:reply, :ok, new_state}
+    commit(state, Map.delete(state, id), :ok)
   end
 
   def handle_call(:clear_active_booking_blocks, _from, state) do
     new_state =
       Map.new(state, fn {id, hunt} ->
-        if hunt.blocked_reason == "active_booking_limit" do
+        if is_nil(hunt.claim) and hunt.blocked_reason == "active_booking_limit" do
           {id, Hunt.touch(%{hunt | blocked_reason: nil})}
         else
           {id, hunt}
         end
       end)
 
-    persist(new_state)
-    wake_poller()
-    {:reply, :ok, new_state}
+    commit(state, new_state, :ok)
+  end
+
+  # Linearization point: check the latest intent and reserve it in one call.
+  # Never do network I/O in the store. A claim is paused on disk until a
+  # known outcome releases it, including across unrelated writes and restarts.
+  def handle_call({:claim, hunt, slot}, _from, state) do
+    current = Map.get(state, hunt.id)
+
+    if eligible?(current, hunt, slot) do
+      claimed = %{current | claim: make_ref()}
+      commit(state, Map.put(state, hunt.id, claimed), {:ok, claimed}, false)
+    else
+      {:reply, {:error, :stale_hunt}, state}
+    end
+  end
+
+  def handle_call({:finish, claimed, outcome}, _from, state) do
+    if Map.get(state, claimed.id) == claimed do
+      paused = recovery_state(claimed)
+      success? = outcome == :success
+      stop? = outcome == :uncertain or (success? and claimed.after_match == :stop_on_first)
+      released = if stop?, do: Hunt.touch(paused), else: %{claimed | claim: nil}
+      released = if success?, do: %{released | blocked_reason: nil}, else: released
+
+      # The last successful write already saved `paused`. If rearming fails,
+      # keep that same safe state in memory, not a live or orphaned claim.
+      fallback = Map.put(state, claimed.id, paused)
+      commit(fallback, Map.put(state, claimed.id, released), :ok)
+    else
+      # A later edit or deletion owns the hunt now.
+      {:reply, :superseded, state}
+    end
+  end
+
+  defp eligible?(%Hunt{claim: nil, revision: rev} = current, %Hunt{revision: rev} = hunt, slot)
+       when is_reference(rev) do
+    current.mode == hunt.mode and current.after_match == hunt.after_match and
+      current.mode in [:alert_only, :auto_book] and
+      current.after_match in [:stop_on_first, :continue] and
+      Hunt.matches?(current, slot)
+  end
+
+  defp eligible?(_, _, _), do: false
+
+  defp recovery_state(%Hunt{claim: nil} = hunt), do: hunt
+  defp recovery_state(hunt), do: %{hunt | claim: nil, active?: false}
+
+  defp commit(state, next, reply, wake? \\ true) do
+    case persist(next) do
+      :ok ->
+        if wake?, do: wake_poller()
+        {:reply, reply, next}
+
+      {:error, _} ->
+        Logger.warning("Could not save hunts")
+        {:reply, {:error, :persistence_failed}, state}
+    end
   end
 
   defp load do
@@ -142,14 +196,22 @@ defmodule Lacuna.Hunts.Store do
 
   defp persist(state) do
     with path when is_binary(path) and path != "" <- path(),
-         :ok <- File.mkdir_p(Path.dirname(path)) do
-      tmp = path <> ".tmp"
-      data = state |> Map.values() |> Enum.map(&Hunt.to_json/1) |> Jason.encode!()
-      File.write!(tmp, data)
-      File.rename!(tmp, path)
+         :ok <- File.mkdir_p(Path.dirname(path)),
+         hunts = Enum.map(Map.values(state), &Hunt.to_json(recovery_state(&1))),
+         {:ok, data} <- Jason.encode(hunts),
+         tmp = path <> ".tmp",
+         :ok <- File.write(tmp, data) do
+      case File.rename(tmp, path) do
+        :ok ->
+          :ok
+
+        {:error, _} = error ->
+          File.rm(tmp)
+          error
+      end
+    else
+      _ -> {:error, :persistence_failed}
     end
-  rescue
-    e -> Logger.warning("Failed to persist hunts: #{Exception.message(e)}")
   end
 
   defp path, do: Application.get_env(:lacuna, :hunt_store_path)

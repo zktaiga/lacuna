@@ -15,7 +15,10 @@ defmodule Lacuna.HuntDispatchTest do
 
     def facility_availability(:synthetic, id, _date) do
       if hook = Process.get(:during_read), do: hook.()
+      Process.get(:availability_result) || available(id)
+    end
 
+    defp available(id) do
       {:ok,
        %{
          "facility_id" => id,
@@ -112,6 +115,15 @@ defmodule Lacuna.HuntDispatchTest do
     refute_received {:notified, _, _}
   end
 
+  test "an error after revocation does not offer a stale booking button", %{hunt: hunt} do
+    Process.put(:during_read, fn -> Store.deactivate(hunt.id) end)
+    Process.put(:availability_result, {:error, :timeout})
+    dispatch(hunt, "a")
+    assert_received :inventory
+    refute_received {:attempt, _}
+    refute_received {:notified, _, _}
+  end
+
   test "a completion cannot stop an edited hunt", %{hunt: hunt} do
     Process.put(:during_book, fn ->
       {:ok, _} = Store.set_after_match(hunt.id, :continue)
@@ -179,6 +191,156 @@ defmodule Lacuna.HuntDispatchTest do
     assert Store.get(hunt.id).active?
   end
 
+  test "a claim cannot be duplicated or finalized twice", %{hunt: hunt} do
+    assert {:ok, first} = Store.claim(hunt, slot("a"))
+    assert {:error, :stale_hunt} = Store.claim(hunt, slot("b"))
+    assert :ok = Store.finish(first, :rejected)
+    assert {:ok, second} = Store.claim(hunt, slot("b"))
+    assert :superseded = Store.finish(first, :success)
+    assert Store.get(hunt.id) == second
+    assert :ok = Store.finish(second, :success)
+    refute Store.get(hunt.id).active?
+  end
+
+  test "an interrupted claim stays paused across unrelated writes and restart", %{hunt: hunt} do
+    assert {:ok, _} = Store.claim(hunt, slot("a"))
+    assert {:ok, _} = Store.create_default()
+    restart_store()
+    refute Store.get(hunt.id).active?
+    dispatch(hunt, "b")
+    refute_received {:attempt, _}
+  end
+
+  test "a restart invalidates old snapshots even with unchanged values", %{hunt: hunt} do
+    restart_store()
+    dispatch(hunt, "a")
+    refute_received {:attempt, _}
+    dispatch(Store.get(hunt.id), "b")
+    assert_received {:attempt, "b"}
+  end
+
+  test "a deleted hunt is not recreated by completion", %{hunt: hunt} do
+    Process.put(:during_book, fn ->
+      assert :ok = Store.delete(hunt.id)
+      {:ok, %{}}
+    end)
+
+    dispatch(hunt, "a")
+    assert_received {:attempt, "a"}
+    assert Store.get(hunt.id) == nil
+    restart_store()
+    assert Store.get(hunt.id) == nil
+  end
+
+  test "a raised alert releases the claim, not an already confirmed booking", %{hunt: hunt} do
+    {:ok, hunt} = Store.set_mode(hunt.id, :alert_only)
+
+    assert_raise RuntimeError, "offline", fn ->
+      dispatch(hunt, "a", prepare_alert: fn _, _ -> fn -> raise "offline" end end)
+    end
+
+    assert Store.get(hunt.id).active?
+    dispatch(hunt, "b")
+    assert_received {:alert, "b"}
+    refute Store.get(hunt.id).active?
+  end
+
+  test "an ambiguous transport failure suspends even a continuing hunt", %{hunt: hunt} do
+    {:ok, hunt} = Store.set_after_match(hunt.id, :continue)
+    Process.put(:during_book, fn -> {:error, {:transport, :timeout}} end)
+    dispatch(hunt, "a")
+    assert_received {:notified, {:error, :hunt_outcome_uncertain}, false}
+    dispatch(hunt, "b")
+    refute_received {:attempt, "b"}
+    restart_store()
+    refute Store.get(hunt.id).active?
+  end
+
+  test "a server error is not proof of rejection", %{hunt: hunt} do
+    Process.put(:during_book, fn -> {:error, {:upstream, 500, "unknown"}} end)
+    dispatch(hunt, "a")
+    assert_received {:notified, {:error, :hunt_outcome_uncertain}, false}
+    refute Store.get(hunt.id).active?
+  end
+
+  test "an exception during a write leaves the hunt paused", %{hunt: hunt} do
+    Process.put(:during_book, fn -> raise "lost response" end)
+    dispatch(hunt, "a")
+    assert_received {:notified, {:error, :hunt_outcome_uncertain}, false}
+    refute Store.get(hunt.id).active?
+  end
+
+  test "an unwritable store prevents the automatic action", %{hunt: hunt, path: path} do
+    File.mkdir!(path <> ".tmp")
+    dispatch(hunt, "a")
+    refute_received {:attempt, _}
+    assert_received {:notified, {:error, :persistence_failed}, true}
+    assert Store.get(hunt.id) == hunt
+  end
+
+  test "failed rearm retains the durable pause without losing the receipt", %{hunt: hunt, path: path} do
+    {:ok, hunt} = Store.set_after_match(hunt.id, :continue)
+
+    Process.put(:during_book, fn ->
+      File.mkdir!(path <> ".tmp")
+      {:ok, %{}}
+    end)
+
+    dispatch(hunt, "a")
+    assert_received {:notified, {:ok, %{hunt_paused: true}}, false}
+    dispatch(hunt, "b")
+    refute_received {:attempt, "b"}
+    restart_store()
+    refute Store.get(hunt.id).active?
+  end
+
+  test "failed edits, creation and cleanup never change state or acknowledge success", %{
+    hunt: hunt,
+    path: path
+  } do
+    alias Lacuna.Telegram.Callbacks
+    File.mkdir!(path <> ".tmp")
+    refresh = fn -> send(self(), :refresh) end
+
+    for result <- [
+          Store.deactivate(hunt.id),
+          Store.set_mode(hunt.id, :alert_only),
+          Store.create_default(),
+          Store.clear_active_booking_blocks(),
+          Store.delete(hunt.id)
+        ] do
+      assert {:error, :persistence_failed} = result
+      assert {:ack, "Could not save" <> _, true} = Callbacks.hunt_reply(result, refresh)
+    end
+
+    refute_received :refresh
+    assert Store.list() == [hunt]
+    restart_store()
+    assert [%Hunt{active?: true, mode: :auto_book}] = Store.list()
+  end
+
+  test "mkdir and rename failures leave the original state unchanged", %{hunt: hunt, path: path} do
+    destination = path <> ".dir"
+    File.mkdir!(destination)
+
+    for invalid <- [Path.join(path, "hunts.json"), destination, nil] do
+      Application.put_env(:lacuna, :hunt_store_path, invalid)
+      assert {:error, :persistence_failed} = Store.deactivate(hunt.id)
+      assert Store.get(hunt.id) == hunt
+    end
+
+    refute File.exists?(destination <> ".tmp")
+    Application.put_env(:lacuna, :hunt_store_path, path)
+    assert {:ok, _} = Store.deactivate(hunt.id)
+    restart_store()
+    refute Store.get(hunt.id).active?
+  end
+
+  defp restart_store do
+    stop_supervised!(Store)
+    start_supervised!(Store)
+  end
+
   defp dispatch(hunt, id, overrides \\ []) do
     opts = [
       booking_opts: [api: Backend, session: :synthetic, booker: Booker],
@@ -194,14 +356,16 @@ defmodule Lacuna.HuntDispatchTest do
       end
     ]
 
-    slot = %Slot{
+    Views.handle_hunt(hunt, slot(id), Keyword.merge(opts, overrides))
+  end
+
+  defp slot(id) do
+    %Slot{
       facility_id: id,
       facility_name: "Synthetic",
       date: ~D[2099-01-01],
       start_time: if(id == "a", do: ~T[18:00:00], else: ~T[20:00:00]),
       end_time: if(id == "a", do: ~T[19:00:00], else: ~T[21:00:00])
     }
-
-    Views.handle_hunt(hunt, slot, Keyword.merge(opts, overrides))
   end
 end

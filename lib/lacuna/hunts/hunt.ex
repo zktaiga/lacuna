@@ -8,6 +8,10 @@ defmodule Lacuna.Hunts.Hunt do
   defstruct [
     :id,
     :name,
+    # Process-local tokens. Reloads and edits invalidate all prior snapshots,
+    # including a pause/resume pair within the same clock tick.
+    :revision,
+    :claim,
     active?: true,
     weekdays: [],
     times: [],
@@ -28,6 +32,7 @@ defmodule Lacuna.Hunts.Hunt do
 
     %__MODULE__{
       id: id,
+      revision: make_ref(),
       name: Map.get(attrs, :name),
       active?: Map.get(attrs, :active?, true),
       weekdays: Map.get(attrs, :weekdays, []),
@@ -78,8 +83,10 @@ defmodule Lacuna.Hunts.Hunt do
     })
   end
 
-  def touch(%__MODULE__{} = hunt),
-    do: %{hunt | updated_at: DateTime.utc_now() |> DateTime.truncate(:second)}
+  def touch(%__MODULE__{} = hunt) do
+    now = DateTime.truncate(DateTime.utc_now(), :second)
+    %{hunt | revision: make_ref(), claim: nil, updated_at: now}
+  end
 
   def weekday_keys, do: @weekday_keys
 

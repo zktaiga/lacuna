@@ -299,7 +299,7 @@ defmodule Lacuna.Backend.API do
   the upstream defaults used by the Android client when omitted.
   """
   @spec make_booking(map(), map()) :: result()
-  def make_booking(session, fields) when is_map(fields) do
+  def make_booking(session, fields, before_send \\ fn -> :ok end) when is_map(fields) do
     body =
       fields
       |> Map.put_new("booking_type", "0")
@@ -308,7 +308,8 @@ defmodule Lacuna.Backend.API do
 
     with {:ok, response, _headers} <-
            request(:post, Contract.endpoint(:make_booking), body, session_headers(session),
-             session: session
+             session: session,
+             before_send: before_send
            ) do
       unwrap_response(response)
     end
@@ -434,8 +435,16 @@ defmodule Lacuna.Backend.API do
 
   defp request(method, path, body, headers, opts) do
     # Capture headers and ownership from the same lease, including retries.
-    with {:ok, actual_headers, actual_opts} <- request_lease(headers, opts) do
+    with {:ok, actual_headers, actual_opts} <- request_lease(headers, opts),
+         :ok <- authorize_send(opts) do
       do_request(method, path, body, actual_headers, actual_opts)
+    end
+  end
+
+  defp authorize_send(opts) do
+    case Keyword.get(opts, :before_send) do
+      nil -> :ok
+      check -> check.()
     end
   end
 

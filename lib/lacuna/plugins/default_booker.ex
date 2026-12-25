@@ -16,7 +16,7 @@ defmodule Lacuna.Plugins.DefaultBooker do
   require Logger
 
   @impl true
-  def book(%Slot{} = slot, _ctx) do
+  def book(%Slot{} = slot, ctx) do
     prefs = Config.load!()
 
     cond do
@@ -40,13 +40,11 @@ defmodule Lacuna.Plugins.DefaultBooker do
             }
             |> maybe_put_slot_id(slot)
 
-          case API.make_booking(session, fields) do
-            {:ok, response} ->
+          Lacuna.Hunts.Action.book(ctx, slot, fn before_send ->
+            with {:ok, response} <- API.make_booking(session, fields, before_send) do
               confirm_booking(session, slot, response, before_booking)
-
-            {:error, _} = err ->
-              err
-          end
+            end
+          end)
         end
     end
   end

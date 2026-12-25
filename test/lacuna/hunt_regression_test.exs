@@ -59,9 +59,11 @@ defmodule Lacuna.HuntRegressionTest do
     start_supervised!({Store, []})
     assert Store.get(hunt.id).active?
     result = Store.delete(hunt.id)
+    assert Store.get(hunt.id).active?
     stop_supervised!(Store)
     start_supervised!({Store, []})
     restored = Store.get(hunt.id)
-    assert {:error, _} = result, "delete returned #{inspect(result)}; restored #{inspect(restored)}"
+    assert {:error, :persistence_failed} = result
+    assert %Hunt{active?: true, mode: :auto_book, id: "synthetic"} = restored
   end
 end

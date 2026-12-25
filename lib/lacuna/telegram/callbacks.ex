@@ -108,22 +108,18 @@ defmodule Lacuna.Telegram.Callbacks do
   defp dispatch("hunt:times:" <> id, cq), do: safe(fn -> HuntsView.edit_times(cq.message, id) end)
 
   defp dispatch("hunt:toggle:" <> id, cq) do
-    HuntStore.toggle_active(id)
-    safe(fn -> HuntsView.edit_detail(cq.message, id) end)
-    {:ack, "Updated"}
+    hunt_reply(HuntStore.toggle_active(id), fn -> HuntsView.edit_detail(cq.message, id) end)
   end
 
   defp dispatch("hunt:delete:" <> id, cq) do
-    HuntStore.delete(id)
-    safe(fn -> HuntsView.edit_list(cq.message) end)
-    {:ack, "Deleted"}
+    hunt_reply(HuntStore.delete(id), fn -> HuntsView.edit_list(cq.message) end)
   end
 
   defp dispatch("hunt:day:" <> rest, cq) do
     with [id, day] <- String.split(rest, ":", parts: 2) do
-      HuntStore.toggle_day(id, day)
-      safe(fn -> HuntsView.edit_days(cq.message, id) end)
-      {:ack, "Updated"}
+      hunt_reply(HuntStore.toggle_day(id, day), fn ->
+        HuntsView.edit_days(cq.message, id)
+      end)
     else
       _ -> :ok
     end
@@ -132,9 +128,9 @@ defmodule Lacuna.Telegram.Callbacks do
   defp dispatch("hunt:time:" <> rest, cq) do
     with [id, time_text] <- String.split(rest, ":", parts: 2),
          %Time{} = time <- parse_time_url(String.replace(time_text, ":", "-")) do
-      HuntStore.toggle_time(id, time)
-      safe(fn -> HuntsView.edit_times(cq.message, id) end)
-      {:ack, "Updated"}
+      hunt_reply(HuntStore.toggle_time(id, time), fn ->
+        HuntsView.edit_times(cq.message, id)
+      end)
     else
       _ -> :ok
     end
@@ -142,9 +138,9 @@ defmodule Lacuna.Telegram.Callbacks do
 
   defp dispatch("hunt:mode:set:" <> rest, cq) do
     with [id, mode] <- String.split(rest, ":", parts: 2) do
-      HuntStore.set_mode(id, String.to_existing_atom(mode))
-      safe(fn -> HuntsView.edit_mode(cq.message, id) end)
-      {:ack, "Updated"}
+      hunt_reply(HuntStore.set_mode(id, String.to_existing_atom(mode)), fn ->
+        HuntsView.edit_mode(cq.message, id)
+      end)
     else
       _ -> :ok
     end
@@ -152,9 +148,9 @@ defmodule Lacuna.Telegram.Callbacks do
 
   defp dispatch("hunt:after:set:" <> rest, cq) do
     with [id, after_match] <- String.split(rest, ":", parts: 2) do
-      HuntStore.set_after_match(id, String.to_existing_atom(after_match))
-      safe(fn -> HuntsView.edit_after(cq.message, id) end)
-      {:ack, "Updated"}
+      hunt_reply(HuntStore.set_after_match(id, String.to_existing_atom(after_match)), fn ->
+        HuntsView.edit_after(cq.message, id)
+      end)
     else
       _ -> :ok
     end
@@ -306,6 +302,17 @@ defmodule Lacuna.Telegram.Callbacks do
   defp dispatch("book:" <> key, cq), do: do_book(cq, key)
 
   defp dispatch(_, _cq), do: :unknown
+
+  @doc false
+  def hunt_reply({:error, :not_found}, _refresh), do: {:ack, "Hunt not found", true}
+
+  def hunt_reply({:error, _}, _refresh),
+    do: {:ack, "Could not save. The previous hunt settings still apply.", true}
+
+  def hunt_reply(result, refresh) do
+    safe(refresh)
+    {:ack, if(result == :ok, do: "Deleted", else: "Updated")}
+  end
 
   ## Booking
 
