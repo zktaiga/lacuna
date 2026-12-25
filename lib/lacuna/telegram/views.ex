@@ -141,20 +141,7 @@ defmodule Lacuna.Telegram.Views do
   ## Bus event handlers
 
   @doc "Called by `Plugins.TelegramNotifier` for every event. Pure dispatch."
-  def handle_event({:hunt_slot_opened, hunt, %Slot{} = slot}) do
-    if hunt.mode == :auto_book do
-      auto_book(hunt, slot)
-    else
-      text = "*New slot* · #{hunt.name}\n" <> render_slot(slot) <> booking_notices([slot])
-
-      ExGram.send_message(Access.configured_chat_id(), text,
-        parse_mode: "Markdown",
-        reply_markup: book_keyboard([slot])
-      )
-
-      stop_hunt_if_needed(hunt)
-    end
-  end
+  def handle_event({:hunt_slot_opened, hunt, %Slot{} = slot}), do: handle_hunt(hunt, slot, [])
 
   def handle_event({:slot_opened, %Slot{} = slot}) do
     text = "*New slot*\n" <> render_slot(slot) <> booking_notices([slot])
@@ -175,26 +162,53 @@ defmodule Lacuna.Telegram.Views do
 
   def handle_event(_other), do: :ok
 
-  defp auto_book(hunt, %Slot{} = slot) do
-    case Lacuna.Bookings.book(slot, %{actor: :hunt_auto_book, hunt_id: hunt.id}) do
-      {:ok, _booking} ->
-        ExGram.send_message(
-          Access.configured_chat_id(),
-          "✅ *Auto-booked* · #{hunt.name}\n" <> render_slot(slot),
-          parse_mode: "Markdown"
-        )
+  @doc false
+  def handle_hunt(hunt, %Slot{} = slot, opts) do
+    if hunt.mode == :auto_book do
+      ctx = %{actor: :hunt_auto_book, hunt_id: hunt.id, hunt: hunt}
+      notify = Keyword.get(opts, :notify, &notify_booking/3)
+      result = Lacuna.Bookings.book(slot, ctx, Keyword.get(opts, :booking_opts, []))
+      notify.(hunt, slot, result)
 
+      if match?({:ok, _}, result) do
         HuntStore.clear_block(hunt.id)
         stop_hunt_if_needed(hunt)
-
-      {:error, reason} ->
-        ExGram.send_message(
-          Access.configured_chat_id(),
-          "❌ *Auto-book failed* · #{hunt.name}\n#{render_slot(slot)}\n#{format_booking_error(reason)}",
-          parse_mode: "Markdown",
-          reply_markup: book_keyboard([slot])
-        )
+      end
+    else
+      prepare = Keyword.get(opts, :prepare_alert, &prepare_alert/2)
+      deliver = prepare.(hunt, slot)
+      deliver.()
+      stop_hunt_if_needed(hunt)
     end
+  end
+
+  defp prepare_alert(hunt, slot) do
+    text = "*New slot* · #{hunt.name}\n" <> render_slot(slot) <> booking_notices([slot])
+    keyboard = book_keyboard([slot])
+
+    fn ->
+      ExGram.send_message(Access.configured_chat_id(), text,
+        parse_mode: "Markdown",
+        reply_markup: keyboard
+      )
+    end
+  end
+
+  defp notify_booking(hunt, slot, {:ok, _}) do
+    ExGram.send_message(
+      Access.configured_chat_id(),
+      "✅ *Auto-booked* · #{hunt.name}\n" <> render_slot(slot),
+      parse_mode: "Markdown"
+    )
+  end
+
+  defp notify_booking(hunt, slot, {:error, reason}) do
+    ExGram.send_message(
+      Access.configured_chat_id(),
+      "❌ *Auto-book failed* · #{hunt.name}\n#{render_slot(slot)}\n#{format_booking_error(reason)}",
+      parse_mode: "Markdown",
+      reply_markup: book_keyboard([slot])
+    )
   end
 
   ## Helpers

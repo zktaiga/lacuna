@@ -1,0 +1,38 @@
+name: Offline ExUnit
+
+on:
+  push:
+    branches: [fix/hunt-intent-guard]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Fetch locked test dependencies
+        run: |
+          docker build -t lacuna-test -f- . <<'DOCKERFILE'
+          FROM hexpm/elixir:1.19.5-erlang-28.4-debian-bookworm-20260421-slim
+          ENV MIX_ENV=test LANG=C.UTF-8
+          WORKDIR /work
+          RUN apt-get update -qq && apt-get install -y --no-install-recommends build-essential git ca-certificates
+          RUN mix local.hex --force && mix local.rebar --force
+          COPY mix.exs mix.lock ./
+          COPY config/config.exs config/test.exs ./config/
+          RUN mix deps.get --only test --check-locked
+          DOCKERFILE
+      - name: Compile and test with loopback only
+        run: |
+          git archive HEAD lib config/runtime.exs test .formatter.exs | \
+            docker run --rm --network none -i lacuna-test sh -ec '
+              tar xf -
+              mix test test/lacuna/hunt_regression_test.exs test/lacuna/hunt_dispatch_test.exs test/lacuna/watcher test/lacuna/bookings_test.exs --seed 0
+            '
