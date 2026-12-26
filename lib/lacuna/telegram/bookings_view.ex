@@ -6,12 +6,15 @@ defmodule Lacuna.Telegram.BookingsView do
   alias Lacuna.Hunts.Store, as: HuntStore
   require Logger
 
+  @empty_list "📋 *Bookings*\n\nNo upcoming bookings listed. " <>
+                "If a booking was unconfirmed, verify with the provider before retrying."
+
   ## Send
 
   def send_list(chat_id) do
     case fetch_upcoming() do
       {:ok, []} ->
-        ExGram.send_message(chat_id, "📋 *Bookings*\n\nNo upcoming bookings.",
+        ExGram.send_message(chat_id, @empty_list,
           parse_mode: "Markdown",
           reply_markup: nav_keyboard()
         )
@@ -37,7 +40,7 @@ defmodule Lacuna.Telegram.BookingsView do
   def edit_to_list(message) do
     case fetch_upcoming() do
       {:ok, []} ->
-        ExGram.edit_message_text("📋 *Bookings*\n\nNo upcoming bookings.",
+        ExGram.edit_message_text(@empty_list,
           chat_id: message.chat.id,
           message_id: message.message_id,
           parse_mode: "Markdown",
@@ -170,8 +173,11 @@ defmodule Lacuna.Telegram.BookingsView do
 
   ## Data and rendering
 
-  defp fetch_upcoming do
-    with {:ok, list} <- Bookings.upcoming(cached: true), do: {:ok, sorted(list)}
+  @doc false
+  def fetch_upcoming(opts \\ []) do
+    # This is also the reconciliation read after an unconfirmed creation.
+    with {:ok, list} <- Bookings.upcoming(Keyword.put(opts, :cached, false)),
+         do: {:ok, sorted(list)}
   end
 
   @doc false

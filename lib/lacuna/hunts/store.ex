@@ -20,7 +20,6 @@ defmodule Lacuna.Hunts.Store do
     GenServer.call(__MODULE__, :create_default)
   end
 
-  def toggle_active(id), do: update(id, fn h -> %{h | active?: not h.active?} end)
   def toggle_day(id, day), do: update(id, fn h -> %{h | weekdays: toggle(h.weekdays, day)} end)
 
   def toggle_time(id, time),
@@ -33,6 +32,7 @@ defmodule Lacuna.Hunts.Store do
 
   def rename(id, name), do: update(id, fn h -> %{h | name: name} end)
   def delete(id), do: GenServer.call(__MODULE__, {:delete, id})
+  def activate(id, revision), do: GenServer.call(__MODULE__, {:activate, id, revision})
   def deactivate(id), do: update(id, fn h -> %{h | active?: false} end)
   def block(id, reason), do: update(id, fn h -> %{h | blocked_reason: to_string(reason)} end)
   def clear_block(id), do: update(id, fn h -> %{h | blocked_reason: nil} end)
@@ -43,10 +43,24 @@ defmodule Lacuna.Hunts.Store do
     |> Enum.filter(&Hunt.matches?(&1, slot))
   end
 
-  def selected_weekdays do
-    active()
-    |> Enum.flat_map(& &1.weekdays)
-    |> Enum.uniq()
+  # This early check saves unnecessary reads. Only claim/2 authorizes an effect.
+  def current?(%Hunt{} = hunt, slot), do: eligible?(get(hunt.id), hunt, slot)
+
+  def claim(%Hunt{} = hunt, slot), do: GenServer.call(__MODULE__, {:claim, hunt, slot})
+
+  def finish(%Hunt{claim: token} = claimed, outcome) when is_reference(token),
+    do: GenServer.call(__MODULE__, {:finish, claimed, outcome})
+
+  # [] means every day, not the empty set. A single unrestricted hunt
+  # therefore wins over any narrower weekday filters in the same snapshot.
+  def selected_weekdays(hunts \\ list()) do
+    active = Enum.filter(hunts, &Hunt.active?/1)
+
+    if Enum.any?(active, &(&1.weekdays == [])) do
+      []
+    else
+      active |> Enum.flat_map(& &1.weekdays) |> Enum.uniq()
+    end
   end
 
   def time_options do
@@ -84,10 +98,19 @@ defmodule Lacuna.Hunts.Store do
           after_match: String.to_atom(prefs.hunt.default_after_match)
         })
 
-      new_state = Map.put(state, hunt.id, hunt)
-      persist(new_state)
-      wake_poller()
-      {:reply, {:ok, hunt}, new_state}
+      commit(state, Map.put(state, hunt.id, hunt), {:ok, hunt})
+    end
+  end
+
+  def handle_call({:activate, id, revision}, _from, state) do
+    case Map.get(state, id) do
+      %Hunt{active?: false, claim: nil, revision: ^revision} = hunt when is_binary(revision) ->
+        reason = if hunt.blocked_reason != "reconcile", do: hunt.blocked_reason
+        active = Hunt.touch(%{hunt | active?: true, blocked_reason: reason})
+        commit(state, Map.put(state, id, active), {:ok, active}, pause_on_error: hunt)
+
+      _ ->
+        {:reply, {:error, :stale_hunt}, state}
     end
   end
 
@@ -97,34 +120,145 @@ defmodule Lacuna.Hunts.Store do
         {:reply, {:error, :not_found}, state}
 
       hunt ->
-        updated = hunt |> fun.() |> Hunt.touch()
-        new_state = Map.put(state, id, updated)
-        persist(new_state)
-        wake_poller()
-        {:reply, {:ok, updated}, new_state}
+        updated = edit(hunt, fun.(hunt))
+        commit(state, Map.put(state, id, updated), {:ok, updated}, pause_on_error: hunt)
     end
   end
 
   def handle_call({:delete, id}, _from, state) do
-    new_state = Map.delete(state, id)
-    persist(new_state)
-    wake_poller()
-    {:reply, :ok, new_state}
+    case Map.get(state, id) do
+      nil ->
+        {:reply, {:error, :not_found}, state}
+
+      hunt ->
+        result = commit(state, Map.delete(state, id), :ok, pause_on_error: hunt)
+
+        if hunt.claim && match?({:reply, :ok, _}, result),
+          do: Process.demonitor(hunt.claim, [:flush])
+
+        result
+    end
   end
 
   def handle_call(:clear_active_booking_blocks, _from, state) do
     new_state =
       Map.new(state, fn {id, hunt} ->
-        if hunt.blocked_reason == "active_booking_limit" do
+        if is_nil(hunt.claim) and hunt.blocked_reason == "active_booking_limit" do
           {id, Hunt.touch(%{hunt | blocked_reason: nil})}
         else
           {id, hunt}
         end
       end)
 
-    persist(new_state)
+    commit(state, new_state, :ok)
+  end
+
+  # Linearization point: check the latest intent and reserve it in one call.
+  # Never do network I/O in the store. A claim is paused on disk until a
+  # known outcome releases it, including across unrelated writes and restarts.
+  def handle_call({:claim, hunt, slot}, {owner, _}, state) do
+    current = Map.get(state, hunt.id)
+
+    if eligible?(current, hunt, slot) do
+      claimed = %{current | claim: Process.monitor(owner)}
+      result = commit(state, Map.put(state, hunt.id, claimed), {:ok, claimed}, wake: false)
+      if match?({:reply, {:error, _}, _}, result), do: Process.demonitor(claimed.claim, [:flush])
+      result
+    else
+      {:reply, {:error, :stale_hunt}, state}
+    end
+  end
+
+  def handle_call({:finish, %Hunt{claim: token} = claimed, outcome}, _from, state) do
+    case Map.get(state, claimed.id) do
+      ^claimed ->
+        Process.demonitor(token, [:flush])
+        paused = recovery_state(claimed)
+        success? = outcome == :success
+        stop? = outcome == :uncertain or (success? and claimed.after_match == :stop_on_first)
+        released = if stop?, do: Hunt.touch(paused), else: %{claimed | claim: nil}
+        released = if success?, do: %{released | blocked_reason: nil}, else: released
+
+        # A failed rearm must leave the already durable pause in memory too.
+        commit(state, Map.put(state, claimed.id, released), :ok, pause_on_error: paused)
+
+      %Hunt{claim: ^token} = edited ->
+        Process.demonitor(token, [:flush])
+        {:reply, :superseded, recover(state, edited)}
+
+      _ ->
+        {:reply, :superseded, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, token, :process, _, _}, state) when is_reference(token) do
+    case Enum.find(state, fn {_id, hunt} -> hunt.claim == token end) do
+      nil ->
+        {:noreply, state}
+
+      {_, hunt} ->
+        Lacuna.Bookings.invalidate()
+        {:noreply, recover(state, hunt)}
+    end
+  end
+
+  # Every successful write already saved the recovery state. Release only the
+  # matching monitor, retaining any edits, and require a fresh Resume.
+  defp recover(state, hunt) do
     wake_poller()
-    {:reply, :ok, new_state}
+    Map.put(state, hunt.id, Hunt.touch(recovery_state(hunt)))
+  end
+
+  defp eligible?(%Hunt{claim: nil, revision: rev} = current, %Hunt{revision: rev} = hunt, slot)
+       when is_binary(rev) do
+    current.mode == hunt.mode and current.after_match == hunt.after_match and
+      current.mode in [:alert_only, :auto_book] and
+      current.after_match in [:stop_on_first, :continue] and
+      Hunt.matches?(current, slot)
+  end
+
+  defp eligible?(_, _, _), do: false
+
+  # No-op controls can retry a save without revoking an unchanged claim.
+  defp edit(hunt, hunt), do: hunt
+
+  defp edit(hunt, changed) do
+    # An edit invalidates authorization before send, but cannot recall a write
+    # already in flight. Keep the monitor until finish or DOWN; never rearm here.
+    active? = hunt.active? and changed.active? and is_nil(hunt.claim)
+
+    reason =
+      if hunt.claim || hunt.blocked_reason == "reconcile",
+        do: "reconcile",
+        else: changed.blocked_reason
+
+    Hunt.touch(%{changed | active?: active?, claim: hunt.claim, blocked_reason: reason})
+  end
+
+  defp recovery_state(%Hunt{claim: nil} = hunt), do: hunt
+  defp recovery_state(hunt), do: %{hunt | claim: nil, active?: false, blocked_reason: "reconcile"}
+
+  defp commit(state, next, reply, opts \\ []) do
+    case persist(next) do
+      :ok ->
+        if Keyword.get(opts, :wake, true), do: wake_poller()
+        {:reply, reply, next}
+
+      {:error, _} ->
+        Logger.warning("Could not save hunts")
+        {:reply, {:error, :persistence_failed}, pause_locally(state, opts[:pause_on_error])}
+    end
+  end
+
+  # A failed edit or deletion must not keep dispatching on the old intent.
+  # This is not a successful save: retry before a restart restores old settings.
+  defp pause_locally(state, nil), do: state
+
+  defp pause_locally(state, hunt) do
+    wake_poller()
+    reason = if hunt.claim, do: "reconcile", else: hunt.blocked_reason
+    Map.put(state, hunt.id, Hunt.touch(%{hunt | active?: false, blocked_reason: reason}))
   end
 
   defp load do
@@ -142,14 +276,22 @@ defmodule Lacuna.Hunts.Store do
 
   defp persist(state) do
     with path when is_binary(path) and path != "" <- path(),
-         :ok <- File.mkdir_p(Path.dirname(path)) do
-      tmp = path <> ".tmp"
-      data = state |> Map.values() |> Enum.map(&Hunt.to_json/1) |> Jason.encode!()
-      File.write!(tmp, data)
-      File.rename!(tmp, path)
+         :ok <- File.mkdir_p(Path.dirname(path)),
+         hunts = Enum.map(Map.values(state), &Hunt.to_json(recovery_state(&1))),
+         {:ok, data} <- Jason.encode(hunts),
+         tmp = path <> ".tmp",
+         :ok <- File.write(tmp, data) do
+      case File.rename(tmp, path) do
+        :ok ->
+          :ok
+
+        {:error, _} = error ->
+          File.rm(tmp)
+          error
+      end
+    else
+      _ -> {:error, :persistence_failed}
     end
-  rescue
-    e -> Logger.warning("Failed to persist hunts: #{Exception.message(e)}")
   end
 
   defp path, do: Application.get_env(:lacuna, :hunt_store_path)

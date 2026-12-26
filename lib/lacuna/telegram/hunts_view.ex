@@ -34,6 +34,9 @@ defmodule Lacuna.Telegram.HuntsView do
 
       {:error, :max_active_hunts} ->
         edit(message, "⚠️ You already have the maximum number of active hunts.", list_markup())
+
+      {:error, :persistence_failed} ->
+        edit(message, "⚠️ Could not save the hunt. Nothing was created.", list_markup())
     end
   end
 
@@ -109,7 +112,15 @@ defmodule Lacuna.Telegram.HuntsView do
     """
   end
 
-  defp detail_markup(hunt) do
+  @doc false
+  def detail_markup(hunt) do
+    {label, data} =
+      cond do
+        hunt.active? -> {"Pause", "hunt:pause:#{hunt.id}"}
+        hunt.claim -> {"Refresh", "hunt:show:#{hunt.id}"}
+        true -> {"Resume", "hunt:resume:#{hunt.id}:#{hunt.revision}"}
+      end
+
     %ExGram.Model.InlineKeyboardMarkup{
       inline_keyboard: [
         [
@@ -134,8 +145,8 @@ defmodule Lacuna.Telegram.HuntsView do
         ],
         [
           %ExGram.Model.InlineKeyboardButton{
-            text: if(hunt.active?, do: "Pause", else: "Resume"),
-            callback_data: "hunt:toggle:#{hunt.id}"
+            text: label,
+            callback_data: data
           },
           %ExGram.Model.InlineKeyboardButton{
             text: "Delete",
@@ -292,6 +303,10 @@ defmodule Lacuna.Telegram.HuntsView do
   defp status(_), do: "⏸"
 
   defp blocked_label("active_booking_limit"), do: "active booking already exists"
+
+  defp blocked_label("reconcile"),
+    do: "Review the last action before resuming. For bookings, check /bookings and the provider."
+
   defp blocked_label(other), do: other
 
   defp escape(text) when is_binary(text), do: String.replace(text, "_", "\\_")

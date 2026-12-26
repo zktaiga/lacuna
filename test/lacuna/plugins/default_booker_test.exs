@@ -2,6 +2,7 @@ defmodule Lacuna.Plugins.DefaultBookerTest do
   use ExUnit.Case, async: false
 
   alias Lacuna.Backend.{API, Cache, Session}
+  alias Lacuna.Hunts.Store
   alias Lacuna.Plugins.DefaultBooker
   alias Lacuna.Slot
 
@@ -26,6 +27,83 @@ defmodule Lacuna.Plugins.DefaultBookerTest do
     end)
 
     %{bypass: bypass, slot: slot()}
+  end
+
+  @tag :tmp_dir
+  test "revocation at the default booker's last inventory read prevents the POST", %{
+    bypass: bypass,
+    slot: slot,
+    tmp_dir: dir
+  } do
+    hunt = auto_hunt(dir)
+    owner = self()
+
+    Bypass.expect(bypass, fn conn ->
+      case conn.request_path do
+        "/facilities/m_get_my_bookings_v3" ->
+          {:ok, _} = Store.deactivate(hunt.id)
+          send(owner, :revoked)
+
+        "/facilities/m_member_make_booking" ->
+          send(owner, :unexpected_write)
+
+        _ ->
+          :ok
+      end
+
+      route(conn, booking_response: app_error(409, "unavailable"))
+    end)
+
+    ctx = %{actor: :hunt_auto_book, hunt_id: hunt.id, hunt: hunt}
+    assert {:error, :stale_hunt} = DefaultBooker.book(slot, ctx)
+    assert_received :revoked
+    refute_received :unexpected_write
+  end
+
+  @tag :tmp_dir
+  test "the default path confirms a single write and pauses before the receipt", %{
+    bypass: bypass,
+    slot: slot,
+    tmp_dir: dir
+  } do
+    hunt = auto_hunt(dir)
+    writes = start_supervised!({Agent, fn -> 0 end})
+
+    Bypass.expect(bypass, fn conn ->
+      if conn.request_path == "/facilities/m_member_make_booking" do
+        Agent.update(writes, &(&1 + 1))
+      end
+
+      records = if Agent.get(writes, & &1) > 0, do: [matching_booking("book-1")], else: []
+
+      route(conn,
+        booking_response: envelope(%{"booking_id" => "book-1"}),
+        bookings_response: bookings(records)
+      )
+    end)
+
+    notify = fn h, _, result -> send(self(), {:receipt, result, Store.get(h.id).active?}) end
+    Lacuna.Telegram.Views.handle_hunt(hunt, slot, notify: notify)
+    Lacuna.Telegram.Views.handle_hunt(hunt, slot, notify: notify)
+    assert_received {:receipt, {:ok, %{booking: %{"booking_id" => "book-1"}}}, false}
+    refute_received {:receipt, _, _}
+    assert Agent.get(writes, & &1) == 1
+  end
+
+  test "final authorization can still veto dispatch after acquiring the session lease", %{
+    bypass: bypass
+  } do
+    owner = self()
+
+    Bypass.expect(bypass, fn conn ->
+      if conn.request_path == "/facilities/m_member_make_booking", do: send(owner, :unexpected_write)
+      route(conn, booking_response: app_error(409, "unavailable"))
+    end)
+
+    assert {:error, :stale_hunt} =
+             API.make_booking(Session.current!(), %{}, fn -> {:error, :stale_hunt} end)
+
+    refute_received :unexpected_write
   end
 
   test "make_booking exposes app-level booking failures", %{bypass: bypass} do
@@ -319,6 +397,19 @@ defmodule Lacuna.Plugins.DefaultBookerTest do
 
     assert {:error, {:cancellation_not_confirmed, "booking-1", %{}}} =
              DefaultBooker.cancel("booking-1", %{})
+  end
+
+  defp auto_hunt(dir) do
+    previous = Application.get_env(:lacuna, :hunt_store_path)
+    Application.put_env(:lacuna, :hunt_store_path, Path.join(dir, "hunts.json"))
+    on_exit(fn -> restore_env(:hunt_store_path, previous) end)
+    start_supervised!(Store)
+    {:ok, hunt} = Store.create_default()
+
+    {:ok, hunt} =
+      Store.update(hunt.id, &%{&1 | mode: :auto_book, after_match: :stop_on_first, times: []})
+
+    hunt
   end
 
   defp matching_booking(id) do

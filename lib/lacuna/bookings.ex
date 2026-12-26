@@ -234,7 +234,16 @@ defmodule Lacuna.Bookings do
         Config.load!().plugins.booker || Lacuna.Plugins.DefaultBooker
       end)
 
-    case apply(booker, :book, [slot, ctx]) do
+    # DefaultBooker has additional blocking reads; it claims immediately
+    # before the write instead. Other plug-ins own the action from book/2.
+    result =
+      if booker == Lacuna.Plugins.DefaultBooker do
+        booker.book(slot, ctx)
+      else
+        Lacuna.Hunts.Action.book(ctx, slot, fn _ -> booker.book(slot, ctx) end)
+      end
+
+    case result do
       {:error, reason} ->
         if active_booking_limit?(reason),
           do: {:error, {:household_booking_limit, reason}},
@@ -440,7 +449,8 @@ defmodule Lacuna.Bookings do
   defp api(opts), do: Keyword.get(opts, :api, API)
   defp session(opts), do: Keyword.get_lazy(opts, :session, &Session.current!/0)
 
-  defp invalidate do
+  @doc false
+  def invalidate do
     Cache.delete(:my_bookings)
     Cache.delete_prefix(:availability_day)
   end

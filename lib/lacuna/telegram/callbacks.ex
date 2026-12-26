@@ -93,75 +93,7 @@ defmodule Lacuna.Telegram.Callbacks do
   defp dispatch("menu:hunts", cq), do: safe(fn -> HuntsView.edit_list(cq.message) end)
   defp dispatch("menu:bookings", cq), do: safe(fn -> BookingsView.edit_to_list(cq.message) end)
 
-  defp dispatch("hunt:list", cq), do: safe(fn -> HuntsView.edit_list(cq.message) end)
-  defp dispatch("hunt:new", cq), do: safe(fn -> HuntsView.new_hunt(cq.message) end)
-  defp dispatch("hunt:pace", cq), do: safe(fn -> HuntsView.edit_pace(cq.message) end)
-
-  defp dispatch("hunt:pace:set:" <> profile, cq) do
-    Settings.set_poll_profile(String.to_existing_atom(profile))
-    safe(fn -> HuntsView.edit_list(cq.message) end)
-    {:ack, "Pace updated"}
-  end
-
-  defp dispatch("hunt:show:" <> id, cq), do: safe(fn -> HuntsView.edit_detail(cq.message, id) end)
-  defp dispatch("hunt:days:" <> id, cq), do: safe(fn -> HuntsView.edit_days(cq.message, id) end)
-  defp dispatch("hunt:times:" <> id, cq), do: safe(fn -> HuntsView.edit_times(cq.message, id) end)
-
-  defp dispatch("hunt:toggle:" <> id, cq) do
-    HuntStore.toggle_active(id)
-    safe(fn -> HuntsView.edit_detail(cq.message, id) end)
-    {:ack, "Updated"}
-  end
-
-  defp dispatch("hunt:delete:" <> id, cq) do
-    HuntStore.delete(id)
-    safe(fn -> HuntsView.edit_list(cq.message) end)
-    {:ack, "Deleted"}
-  end
-
-  defp dispatch("hunt:day:" <> rest, cq) do
-    with [id, day] <- String.split(rest, ":", parts: 2) do
-      HuntStore.toggle_day(id, day)
-      safe(fn -> HuntsView.edit_days(cq.message, id) end)
-      {:ack, "Updated"}
-    else
-      _ -> :ok
-    end
-  end
-
-  defp dispatch("hunt:time:" <> rest, cq) do
-    with [id, time_text] <- String.split(rest, ":", parts: 2),
-         %Time{} = time <- parse_time_url(String.replace(time_text, ":", "-")) do
-      HuntStore.toggle_time(id, time)
-      safe(fn -> HuntsView.edit_times(cq.message, id) end)
-      {:ack, "Updated"}
-    else
-      _ -> :ok
-    end
-  end
-
-  defp dispatch("hunt:mode:set:" <> rest, cq) do
-    with [id, mode] <- String.split(rest, ":", parts: 2) do
-      HuntStore.set_mode(id, String.to_existing_atom(mode))
-      safe(fn -> HuntsView.edit_mode(cq.message, id) end)
-      {:ack, "Updated"}
-    else
-      _ -> :ok
-    end
-  end
-
-  defp dispatch("hunt:after:set:" <> rest, cq) do
-    with [id, after_match] <- String.split(rest, ":", parts: 2) do
-      HuntStore.set_after_match(id, String.to_existing_atom(after_match))
-      safe(fn -> HuntsView.edit_after(cq.message, id) end)
-      {:ack, "Updated"}
-    else
-      _ -> :ok
-    end
-  end
-
-  defp dispatch("hunt:mode:" <> id, cq), do: safe(fn -> HuntsView.edit_mode(cq.message, id) end)
-  defp dispatch("hunt:after:" <> id, cq), do: safe(fn -> HuntsView.edit_after(cq.message, id) end)
+  defp dispatch("hunt:" <> _ = data, cq), do: dispatch_hunt(data, cq.message, HuntsView)
 
   defp dispatch("free:close", cq) do
     safe(fn -> ExGram.delete_message(cq.message.chat.id, cq.message.message_id) end)
@@ -306,6 +238,109 @@ defmodule Lacuna.Telegram.Callbacks do
   defp dispatch("book:" <> key, cq), do: do_book(cq, key)
 
   defp dispatch(_, _cq), do: :unknown
+
+  @doc false
+  def dispatch_hunt("hunt:list", message, view), do: safe(fn -> view.edit_list(message) end)
+  def dispatch_hunt("hunt:new", message, view), do: safe(fn -> view.new_hunt(message) end)
+  def dispatch_hunt("hunt:pace", message, view), do: safe(fn -> view.edit_pace(message) end)
+
+  def dispatch_hunt("hunt:pace:set:" <> profile, message, view) do
+    Settings.set_poll_profile(String.to_existing_atom(profile))
+    safe(fn -> view.edit_list(message) end)
+    {:ack, "Pace updated"}
+  end
+
+  def dispatch_hunt("hunt:show:" <> id, message, view), do: safe(fn -> view.edit_detail(message, id) end)
+  def dispatch_hunt("hunt:days:" <> id, message, view), do: safe(fn -> view.edit_days(message, id) end)
+  def dispatch_hunt("hunt:times:" <> id, message, view), do: safe(fn -> view.edit_times(message, id) end)
+
+  # A retry of Pause must not accidentally resume a locally paused hunt.
+  def dispatch_hunt("hunt:pause:" <> id, message, view) do
+    hunt_reply(HuntStore.deactivate(id), fn -> view.edit_detail(message, id) end)
+  end
+
+  def dispatch_hunt("hunt:resume:" <> rest, message, view) do
+    case String.split(rest, ":", parts: 2) do
+      [id, revision] ->
+        hunt_reply(HuntStore.activate(id, revision), fn -> view.edit_detail(message, id) end)
+
+      [id] ->
+        dispatch_hunt("hunt:toggle:" <> id, message, view)
+    end
+  end
+
+  # Legacy buttons do not carry the displayed intent. Refresh rather than
+  # guessing which operation was requested.
+  def dispatch_hunt("hunt:toggle:" <> id, message, view) do
+    hunt_reply({:error, :stale_hunt}, fn -> view.edit_detail(message, id) end)
+  end
+
+  def dispatch_hunt("hunt:delete:" <> id, message, view) do
+    hunt_reply(HuntStore.delete(id), fn -> view.edit_list(message) end)
+  end
+
+  def dispatch_hunt("hunt:day:" <> rest, message, view) do
+    with [id, day] <- String.split(rest, ":", parts: 2) do
+      hunt_reply(HuntStore.toggle_day(id, day), fn ->
+        view.edit_days(message, id)
+      end)
+    else
+      _ -> :ok
+    end
+  end
+
+  def dispatch_hunt("hunt:time:" <> rest, message, view) do
+    with [id, time_text] <- String.split(rest, ":", parts: 2),
+         %Time{} = time <- parse_time_url(String.replace(time_text, ":", "-")) do
+      hunt_reply(HuntStore.toggle_time(id, time), fn ->
+        view.edit_times(message, id)
+      end)
+    else
+      _ -> :ok
+    end
+  end
+
+  def dispatch_hunt("hunt:mode:set:" <> rest, message, view) do
+    with [id, mode] <- String.split(rest, ":", parts: 2) do
+      hunt_reply(HuntStore.set_mode(id, String.to_existing_atom(mode)), fn ->
+        view.edit_mode(message, id)
+      end)
+    else
+      _ -> :ok
+    end
+  end
+
+  def dispatch_hunt("hunt:after:set:" <> rest, message, view) do
+    with [id, after_match] <- String.split(rest, ":", parts: 2) do
+      hunt_reply(HuntStore.set_after_match(id, String.to_existing_atom(after_match)), fn ->
+        view.edit_after(message, id)
+      end)
+    else
+      _ -> :ok
+    end
+  end
+
+  def dispatch_hunt("hunt:mode:" <> id, message, view), do: safe(fn -> view.edit_mode(message, id) end)
+  def dispatch_hunt("hunt:after:" <> id, message, view), do: safe(fn -> view.edit_after(message, id) end)
+
+  def dispatch_hunt(_, _, _), do: :unknown
+
+  defp hunt_reply({:error, :not_found}, _refresh), do: {:ack, "Hunt not found", true}
+
+  defp hunt_reply({:error, :stale_hunt}, refresh) do
+    safe(refresh)
+    {:ack, "Controls refreshed. Please choose Pause or Resume.", true}
+  end
+
+  defp hunt_reply({:error, _}, _refresh) do
+    {:ack, "Could not save. Paused locally only. Retry before restarting or old settings may return.",
+     true}
+  end
+
+  defp hunt_reply(result, refresh) do
+    safe(refresh)
+    {:ack, if(result == :ok, do: "Deleted", else: "Updated")}
+  end
 
   ## Booking
 

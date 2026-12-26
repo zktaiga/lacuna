@@ -89,6 +89,13 @@ defmodule Lacuna.BookingsTest do
     %{pid: pid, slot: slot(), opts: [api: Backend, session: pid, booker: Booker]}
   end
 
+  test "the /bookings reconciliation read bypasses cached empty inventory", %{opts: opts} do
+    Cache.put(:my_bookings, [], 60)
+    assert {:ok, []} = Bookings.upcoming(Keyword.put(opts, :cached, true))
+    assert {:ok, [fresh]} = Lacuna.Telegram.BookingsView.fetch_upcoming(opts)
+    assert fresh == booking()
+  end
+
   defmodule UnitlessBackend do
     def my_bookings(_), do: {:ok, %{"my_bookings" => %{"0" => [Lacuna.BookingsTest.booking()]}}}
 

@@ -8,6 +8,10 @@ defmodule Lacuna.Hunts.Hunt do
   defstruct [
     :id,
     :name,
+    # Never persisted. Edits rotate the compact callback revision, not the
+    # monitor for an action that may still be in flight.
+    :revision,
+    :claim,
     active?: true,
     weekdays: [],
     times: [],
@@ -24,10 +28,11 @@ defmodule Lacuna.Hunts.Hunt do
 
   def new(attrs \\ %{}) do
     now = DateTime.utc_now() |> DateTime.truncate(:second)
-    id = Map.get(attrs, :id) || new_id()
+    id = Map.get(attrs, :id) || token(6)
 
     %__MODULE__{
       id: id,
+      revision: token(16),
       name: Map.get(attrs, :name),
       active?: Map.get(attrs, :active?, true),
       weekdays: Map.get(attrs, :weekdays, []),
@@ -78,8 +83,10 @@ defmodule Lacuna.Hunts.Hunt do
     })
   end
 
-  def touch(%__MODULE__{} = hunt),
-    do: %{hunt | updated_at: DateTime.utc_now() |> DateTime.truncate(:second)}
+  def touch(%__MODULE__{} = hunt) do
+    now = DateTime.truncate(DateTime.utc_now(), :second)
+    %{hunt | revision: token(16), updated_at: now}
+  end
 
   def weekday_keys, do: @weekday_keys
 
@@ -139,8 +146,8 @@ defmodule Lacuna.Hunts.Hunt do
   defp parse_atom(value, _default) when is_atom(value), do: value
   defp parse_atom(_, default), do: default
 
-  defp new_id do
-    6
+  defp token(bytes) do
+    bytes
     |> :crypto.strong_rand_bytes()
     |> Base.url_encode64(padding: false)
   end
