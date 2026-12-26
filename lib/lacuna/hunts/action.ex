@@ -17,6 +17,7 @@ defmodule Lacuna.Hunts.Action do
 
       result = attempt(send_request, before_send)
       outcome = outcome(result)
+      if outcome == :uncertain, do: Lacuna.Bookings.invalidate()
       saved = Store.finish(claimed, outcome)
 
       case {outcome, saved} do

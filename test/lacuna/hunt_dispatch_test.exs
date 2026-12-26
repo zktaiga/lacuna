@@ -1,9 +1,9 @@
 defmodule Lacuna.HuntDispatchTest do
   use ExUnit.Case, async: false
 
+  alias Lacuna.Backend.Cache
   alias Lacuna.Hunts.{Hunt, Store}
   alias Lacuna.Slot
-  alias Lacuna.Backend.Cache
   alias Lacuna.Telegram.{Callbacks, HuntsView, Views}
   alias Lacuna.Watcher.Poller
 
@@ -85,8 +85,8 @@ defmodule Lacuna.HuntDispatchTest do
         :pause -> Store.deactivate(id)
         :delete -> Store.delete(id)
         :resume ->
-          Store.deactivate(id)
-          Store.toggle_active(id)
+          {:ok, paused} = Store.deactivate(id)
+          {:ok, _} = Store.activate(id, paused.revision)
 
         :days -> Store.toggle_day(id, "Thu")
         :times -> Store.toggle_time(id, ~T[18:00:00])
@@ -132,25 +132,34 @@ defmodule Lacuna.HuntDispatchTest do
     result =
       Lacuna.Hunts.Action.book(ctx, slot("a"), fn authorize ->
         assert :ok == authorize.()
-        {:ok, _} = Store.deactivate(hunt.id)
+        {:ok, pending} = Store.deactivate(hunt.id)
+        send(self(), Store.activate(hunt.id, pending.revision))
         authorize.()
       end)
 
     assert {:error, :stale_hunt} = result
-    refute Store.get(hunt.id).active?
+    assert_received {:error, :stale_hunt}
+    assert %{active?: false, claim: nil} = Store.get(hunt.id)
   end
 
-  test "a repeated resume does not cancel stop-on-first during a write", %{hunt: hunt} do
+  test "replayed Resume and no-op edits preserve stop-on-first during a write", %{hunt: hunt} do
+    {:ok, _} = Store.deactivate(hunt.id)
+    data = resume_button(hunt.id)
+    assert {:ack, "Updated"} = callback(data)
+
     Process.put(:during_book, fn ->
-      {:ok, _} = Store.activate(hunt.id)
+      send(self(), callback(data))
+      {:ok, _} = Store.set_after_match(hunt.id, :stop_on_first)
       {:ok, %{}}
     end)
 
-    dispatch(hunt, "a")
-    refute Store.get(hunt.id).active?
+    dispatch(Store.get(hunt.id), "a")
+    assert_received {:ack, "Controls refreshed" <> _, true}
+    assert_received {:notified, {:ok, _}, false}
+    assert %{active?: false, blocked_reason: nil} = Store.get(hunt.id)
   end
 
-  test "a completion cannot stop an edited hunt", %{hunt: hunt} do
+  test "changing policy during a write saves the edit without rearming", %{hunt: hunt} do
     Process.put(:during_book, fn ->
       {:ok, _} = Store.set_after_match(hunt.id, :continue)
       {:ok, %{}}
@@ -158,8 +167,8 @@ defmodule Lacuna.HuntDispatchTest do
 
     dispatch(hunt, "a")
     assert_received {:attempt, "a"}
-    assert %{active?: true, after_match: :continue} = Store.get(hunt.id)
-    dispatch(hunt, "b")
+    assert %{active?: false, after_match: :continue, claim: nil} = Store.get(hunt.id)
+    dispatch(Store.get(hunt.id), "b")
     refute_received {:attempt, "b"}
   end
 
@@ -185,10 +194,14 @@ defmodule Lacuna.HuntDispatchTest do
       dispatch(reloaded, "b")
       refute_received {:attempt, "b"}
       assert_received {:edited, false}
-      assert_received {:notified, _, false}
+      assert_received {:notified, result, false}
+
+      if unquote(outcome) == :success,
+        do: assert(match?({:ok, _}, result)),
+        else: assert(result == {:error, :hunt_outcome_uncertain})
 
       for state <- [before, reloaded] do
-        assert %{active?: false, times: [~T[18:00:00], ~T[20:00:00]]} = state
+        assert %{active?: false, claim: nil, times: [~T[18:00:00], ~T[20:00:00]]} = state
       end
     end
   end
@@ -522,6 +535,7 @@ defmodule Lacuna.HuntDispatchTest do
     assert {:error, {"f2", @fri, :invalid_availability}, failed} =
              tick(warm, %{{"f2", @fri} => :bad})
     assert failed.snapshot == warm.snapshot
+    assert failed.coverage == warm.coverage
     assert {:ok, _} = tick(failed, cells)
     refute_received {:lacuna_event, _}
   end
@@ -551,7 +565,17 @@ defmodule Lacuna.HuntDispatchTest do
     refute Store.get(hunt.id).active?
   end
 
-  defp tick(state, cells) do
+  test "rolling the window silently drops and adds dates, but keeps observed empty cells" do
+    start_supervised!(Lacuna.Bus)
+    Lacuna.Bus.subscribe()
+    {:ok, warm} = tick(%Poller{}, %{{"f1", @thu} => :open})
+    cells = %{{"f1", @fri} => :open, {"f1", Date.add(@fri, 1)} => :open}
+    {:ok, _} = tick(warm, cells, @fri)
+    assert_received {:lacuna_event, {:hunt_slot_opened, _, %{date: @fri}}}
+    refute_received {:lacuna_event, _}
+  end
+
+  defp tick(state, cells, today \\ @thu) do
     fetch = fn id, date ->
       value = Map.get(cells, {id, date}, :closed)
 
@@ -564,7 +588,7 @@ defmodule Lacuna.HuntDispatchTest do
        }}
     end
 
-    Poller.run_tick(state, today: @thu, fetch: fetch)
+    Poller.run_tick(state, today: today, fetch: fetch)
   end
 
   defmodule View do

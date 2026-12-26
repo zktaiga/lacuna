@@ -114,7 +114,12 @@ defmodule Lacuna.Telegram.HuntsView do
 
   @doc false
   def detail_markup(hunt) do
-    {label, action} = if hunt.active?, do: {"Pause", "pause"}, else: {"Resume", "resume"}
+    {label, data} =
+      cond do
+        hunt.active? -> {"Pause", "hunt:pause:#{hunt.id}"}
+        hunt.claim -> {"Refresh", "hunt:show:#{hunt.id}"}
+        true -> {"Resume", "hunt:resume:#{hunt.id}:#{hunt.revision}"}
+      end
 
     %ExGram.Model.InlineKeyboardMarkup{
       inline_keyboard: [
@@ -141,7 +146,7 @@ defmodule Lacuna.Telegram.HuntsView do
         [
           %ExGram.Model.InlineKeyboardButton{
             text: label,
-            callback_data: "hunt:#{action}:#{hunt.id}"
+            callback_data: data
           },
           %ExGram.Model.InlineKeyboardButton{
             text: "Delete",
@@ -298,6 +303,10 @@ defmodule Lacuna.Telegram.HuntsView do
   defp status(_), do: "⏸"
 
   defp blocked_label("active_booking_limit"), do: "active booking already exists"
+
+  defp blocked_label("reconcile"),
+    do: "Review the last action before resuming. For bookings, check /bookings and the provider."
+
   defp blocked_label(other), do: other
 
   defp escape(text) when is_binary(text), do: String.replace(text, "_", "\\_")

@@ -26,7 +26,7 @@ defmodule Lacuna.Watcher.Poller do
   defstruct status: :idle,
             timer: nil,
             snapshot: %{},
-            bootstrapped?: false,
+            coverage: MapSet.new(),
             last_tick_at: nil,
             last_error: nil,
             quiet_until: nil
@@ -71,7 +71,7 @@ defmodule Lacuna.Watcher.Poller do
     cond do
       not HuntStore.active?() ->
         cancel(s.timer)
-        {:noreply, %{s | status: :idle, timer: nil, snapshot: %{}, bootstrapped?: false}}
+        {:noreply, %{s | status: :idle, timer: nil, snapshot: %{}, coverage: MapSet.new()}}
 
       sleeping?(Config.load!()) ->
         {:noreply, schedule_tick(%{s | status: :running}, sleep_until_wake_ms(Config.load!()))}
@@ -101,7 +101,7 @@ defmodule Lacuna.Watcher.Poller do
       not HuntStore.active?() and s.status == :running ->
         Logger.info("No active hunts — pausing poller")
         cancel(s.timer)
-        {:noreply, %{s | status: :idle, timer: nil, snapshot: %{}, bootstrapped?: false}}
+        {:noreply, %{s | status: :idle, timer: nil, snapshot: %{}, coverage: MapSet.new()}}
 
       true ->
         {:noreply, s}
@@ -113,39 +113,32 @@ defmodule Lacuna.Watcher.Poller do
   ## Tick implementation
 
   @doc false
-  def run_tick(%{snapshot: prev, bootstrapped?: bootstrapped} = s, opts \\ []) do
+  def run_tick(%{snapshot: prev} = s, opts \\ []) do
     prefs = Config.load!()
     hunts = HuntStore.active()
     today = Keyword.get_lazy(opts, :today, &Lacuna.Clock.local_today/0)
     fetch = Keyword.get(opts, :fetch, &fetch_availability/2)
 
+    days = planned_dates(today, prefs.poll.lookahead_days, hunts)
+
     with {:ok, courts} <- ensure_courts(),
-         {:ok, slots} <- fetch_all_slots(courts, prefs, hunts, today, fetch) do
+         pairs = for(c <- courts, d <- days, do: {c, d}),
+         {:ok, slots} <- fetch_all_slots(pairs, prefs, fetch) do
       now = snapshot_for(hunts, slots)
 
-      cond do
-        not bootstrapped ->
-          # First successful tick: capture baseline silently. We never
-          # want to alert on slots that were already open before the
-          # bot started watching.
-          Logger.info("Hunt bootstrap: #{map_size(now)} matching open slots recorded as baseline")
+      # An empty but valid cell counts as observed. A new hunt revision,
+      # court or day needs its own silent baseline, even on a warm poller.
+      coverage =
+        for hunt <- hunts, {court, date} <- pairs, into: MapSet.new(),
+            do: cell(hunt, court.id, date)
 
-          {:ok,
-           %{
-             s
-             | snapshot: now,
-               bootstrapped?: true,
-               last_tick_at: DateTime.utc_now(),
-               last_error: nil
-           }}
-
-        true ->
-          %{opened: opened, closed: closed} = Differ.diff(prev, now)
-
-          if not muted?(s), do: publish_events(opened, closed, prefs)
-
-          {:ok, %{s | snapshot: now, last_tick_at: DateTime.utc_now(), last_error: nil}}
+      unless muted?(s) do
+        %{opened: opened, closed: closed} = Differ.diff(prev, now)
+        publish_events(covered(opened, s.coverage), covered(closed, coverage))
       end
+
+      next = %{s | snapshot: now, coverage: coverage}
+      {:ok, %{next | last_tick_at: DateTime.utc_now(), last_error: nil}}
     else
       {:error, reason} ->
         Logger.error("Poll tick failed: #{inspect(reason)}")
@@ -210,23 +203,16 @@ defmodule Lacuna.Watcher.Poller do
   # refreshed the cached login after a 401.
   defp fetch_availability(id, date), do: API.facility_availability(Session.current!(), id, date)
 
-  defp fetch_all_slots(courts, prefs, hunts, today, fetch) do
-    days = planned_dates(today, prefs.poll.lookahead_days, hunts)
-
-    pairs = for c <- courts, d <- days, do: {c, d}
-
+  defp fetch_all_slots(pairs, prefs, fetch) do
     Enum.reduce_while(pairs, {:ok, []}, fn {court, date}, {:ok, acc} ->
       maybe_sleep_between_requests(prefs)
 
-      case fetch.(court.id, date) do
-        {:ok, details} ->
-          # facility_availability returns the facility_details map; ensure facility_id present
-          details = Map.put_new(details, "facility_id", court.id)
-          slots = Availability.open_slots(details, date)
-          {:cont, {:ok, acc ++ slots}}
-
-        {:error, reason} ->
-          {:halt, {:error, {court.id, date, reason}}}
+      with {:ok, details} <- fetch.(court.id, date),
+           :ok <- Availability.validate(details) do
+        details = Map.put_new(details, "facility_id", court.id)
+        {:cont, {:ok, acc ++ Availability.open_slots(details, date)}}
+      else
+        {:error, reason} -> {:halt, {:error, {court.id, date, reason}}}
       end
     end)
   end
@@ -251,7 +237,15 @@ defmodule Lacuna.Watcher.Poller do
     end
   end
 
-  defp publish_events(opened, closed, _prefs) do
+  defp cell(hunt, id, date), do: {hunt.id, hunt.revision, to_string(id), date}
+
+  defp covered(events, coverage) do
+    Enum.filter(events, fn %{hunt: hunt, slot: slot} ->
+      MapSet.member?(coverage, cell(hunt, slot.facility_id, slot.date))
+    end)
+  end
+
+  defp publish_events(opened, closed) do
     Enum.each(opened, fn %{hunt: hunt, slot: slot} ->
       Bus.publish({:hunt_slot_opened, hunt, slot})
     end)

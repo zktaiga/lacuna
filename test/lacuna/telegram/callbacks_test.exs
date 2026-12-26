@@ -65,8 +65,8 @@ defmodule Lacuna.Telegram.CallbacksTest do
     refute Store.get(hunt.id).active?
     assert {:ack, "Controls refreshed" <> _, true} = handle("hunt:toggle:#{hunt.id}")
     refute Store.get(hunt.id).active?
-    assert {:ack, "Updated"} = handle("hunt:resume:#{hunt.id}")
-    assert Store.get(hunt.id).active?
+    assert {:ack, "Controls refreshed" <> _, true} = handle("hunt:resume:#{hunt.id}")
+    refute Store.get(hunt.id).active?
   end
 
   test "deletion is only acknowledged after persistence", %{hunt: hunt, path: path} do

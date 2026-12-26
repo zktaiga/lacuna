@@ -259,15 +259,20 @@ defmodule Lacuna.Telegram.Callbacks do
     hunt_reply(HuntStore.deactivate(id), fn -> view.edit_detail(message, id) end)
   end
 
-  def dispatch_hunt("hunt:resume:" <> id, message, view) do
-    hunt_reply(HuntStore.activate(id), fn -> view.edit_detail(message, id) end)
+  def dispatch_hunt("hunt:resume:" <> rest, message, view) do
+    case String.split(rest, ":", parts: 2) do
+      [id, revision] ->
+        hunt_reply(HuntStore.activate(id, revision), fn -> view.edit_detail(message, id) end)
+
+      [id] ->
+        dispatch_hunt("hunt:toggle:" <> id, message, view)
+    end
   end
 
   # Legacy buttons do not carry the displayed intent. Refresh rather than
   # guessing which operation was requested.
   def dispatch_hunt("hunt:toggle:" <> id, message, view) do
-    safe(fn -> view.edit_detail(message, id) end)
-    {:ack, "Controls refreshed. Please choose Pause or Resume.", true}
+    hunt_reply({:error, :stale_hunt}, fn -> view.edit_detail(message, id) end)
   end
 
   def dispatch_hunt("hunt:delete:" <> id, message, view) do
@@ -321,6 +326,11 @@ defmodule Lacuna.Telegram.Callbacks do
   def dispatch_hunt(_, _, _), do: :unknown
 
   defp hunt_reply({:error, :not_found}, _refresh), do: {:ack, "Hunt not found", true}
+
+  defp hunt_reply({:error, :stale_hunt}, refresh) do
+    safe(refresh)
+    {:ack, "Controls refreshed. Please choose Pause or Resume.", true}
+  end
 
   defp hunt_reply({:error, _}, _refresh) do
     {:ack, "Could not save. Paused locally only. Retry before restarting or old settings may return.",

@@ -213,7 +213,8 @@ defmodule Lacuna.Telegram.Views do
   defp notify_booking(_hunt, slot, {:error, :hunt_outcome_uncertain}) do
     ExGram.send_message(
       Access.configured_chat_id(),
-      "⚠️ Booking not confirmed. Check /bookings and /hunts before retrying.\n" <> render_slot(slot)
+      "⚠️ Booking not confirmed. Check /bookings and verify with the provider before retrying " <>
+        "or resuming in /hunts. An empty list does not rule out a booking.\n" <> render_slot(slot)
     )
   end
 

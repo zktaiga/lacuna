@@ -449,7 +449,8 @@ defmodule Lacuna.Bookings do
   defp api(opts), do: Keyword.get(opts, :api, API)
   defp session(opts), do: Keyword.get_lazy(opts, :session, &Session.current!/0)
 
-  defp invalidate do
+  @doc false
+  def invalidate do
     Cache.delete(:my_bookings)
     Cache.delete_prefix(:availability_day)
   end
