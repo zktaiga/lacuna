@@ -170,8 +170,10 @@ defmodule Lacuna.Telegram.BookingsView do
 
   ## Data and rendering
 
-  defp fetch_upcoming do
-    with {:ok, list} <- Bookings.upcoming(cached: true), do: {:ok, sorted(list)}
+  @doc false
+  def fetch_upcoming(opts \\ []) do
+    with {:ok, list} <- Bookings.upcoming(Keyword.put(opts, :cached, true)),
+         do: {:ok, sorted(list)}
   end
 
   @doc false

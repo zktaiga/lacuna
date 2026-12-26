@@ -3,7 +3,9 @@ defmodule Lacuna.HuntDispatchTest do
 
   alias Lacuna.Hunts.{Hunt, Store}
   alias Lacuna.Slot
-  alias Lacuna.Telegram.Views
+  alias Lacuna.Backend.Cache
+  alias Lacuna.Telegram.{Callbacks, HuntsView, Views}
+  alias Lacuna.Watcher.Poller
 
   @moduletag :tmp_dir
 
@@ -159,6 +161,126 @@ defmodule Lacuna.HuntDispatchTest do
     assert %{active?: true, after_match: :continue} = Store.get(hunt.id)
     dispatch(hunt, "b")
     refute_received {:attempt, "b"}
+  end
+
+  for {outcome, restart?} <- [success: false, timeout: false, timeout: true] do
+    test "edit during #{outcome} (restart: #{restart?}) never arms a fresh event", %{
+      hunt: hunt
+    } do
+      {:ok, hunt} = Store.toggle_time(hunt.id, ~T[18:00:00])
+
+      Process.put(:during_book, fn ->
+        {:ok, edited} = Store.toggle_time(hunt.id, ~T[20:00:00])
+        send(self(), {:edited, edited.active?})
+        if unquote(restart?), do: restart_store()
+        if unquote(outcome) == :success, do: {:ok, %{}}, else: {:error, {:transport, :timeout}}
+      end)
+
+      dispatch(hunt, "a")
+      Process.delete(:during_book)
+      assert_received {:attempt, "a"}
+      before = Store.get(hunt.id)
+      restart_store()
+      reloaded = Store.get(hunt.id)
+      dispatch(reloaded, "b")
+      refute_received {:attempt, "b"}
+      assert_received {:edited, false}
+      assert_received {:notified, _, false}
+
+      for state <- [before, reloaded] do
+        assert %{active?: false, times: [~T[18:00:00], ~T[20:00:00]]} = state
+      end
+    end
+  end
+
+  test "an edit during successful alert delivery retains the edit and the stop", %{hunt: hunt} do
+    {:ok, hunt} = Store.set_mode(hunt.id, :alert_only)
+
+    dispatch(hunt, "a",
+      prepare_alert: fn _, _ ->
+        fn ->
+          {:ok, _} = Store.rename(hunt.id, "edited")
+          {:ok, %{}}
+        end
+      end
+    )
+
+    restart_store()
+    dispatch(Store.get(hunt.id), "b")
+    refute_received {:alert, _}
+    assert %{active?: false, name: "edited"} = Store.get(hunt.id)
+  end
+
+  test "a killed claimant leaves the live store paused for reconciliation", %{hunt: hunt} do
+    owner = self()
+    store = Process.whereis(Store)
+    Process.register(owner, Poller)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:during_book, fn ->
+          send(owner, :in_flight)
+          Process.exit(self(), :kill)
+        end)
+
+        dispatch(hunt, "a")
+      end)
+
+    assert_receive :in_flight, 1_000
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 1_000
+    assert_receive :hunts_changed, 1_000
+    assert Process.whereis(Store) == store
+    assert %{active?: false, claim: nil, blocked_reason: "reconcile"} = Store.get(hunt.id)
+    dispatch(Store.get(hunt.id), "b")
+    refute_received {:attempt, _}
+    restart_store()
+    assert %{active?: false, blocked_reason: "reconcile"} = Store.get(hunt.id)
+    assert {:ack, "Updated"} = callback(resume_button(hunt.id))
+    assert %{active?: true, blocked_reason: nil} = Store.get(hunt.id)
+  end
+
+  for outcome <- [:success, :timeout] do
+    test "a displayed Resume cannot replay after #{outcome} or reload", %{hunt: hunt} do
+      {:ok, _} = Store.deactivate(hunt.id)
+      data = resume_button(hunt.id)
+      assert {:ack, "Updated"} = callback(data)
+      assert_received {:detail, _}
+      if unquote(outcome) == :timeout, do: Process.put(:during_book, fn -> {:error, :timeout} end)
+      dispatch(Store.get(hunt.id), "a")
+      assert_received {:attempt, "a"}
+      refute Store.get(hunt.id).active?
+      assert {:ack, "Controls refreshed" <> _, true} = callback(data)
+      assert_received {:detail, _}
+      refute Store.get(hunt.id).active?
+      before_restart = resume_button(hunt.id)
+      restart_store()
+      refute Store.get(hunt.id).active?
+
+      for stale <- [data, before_restart, "hunt:resume:#{hunt.id}"] do
+        assert {:ack, "Controls refreshed" <> _, true} = callback(stale)
+        refute Store.get(hunt.id).active?
+      end
+
+      assert {:ack, "Updated"} = callback(resume_button(hunt.id))
+      assert Store.get(hunt.id).active?
+    end
+  end
+
+  test "a paused-mode edit invalidates the displayed Resume", %{hunt: hunt} do
+    {:ok, _} = Store.deactivate(hunt.id)
+    {:ok, _} = Store.set_mode(hunt.id, :alert_only)
+    data = resume_button(hunt.id)
+    {:ok, _} = Store.set_mode(hunt.id, :auto_book)
+    assert {:ack, "Controls refreshed" <> _, true} = callback(data)
+    refute Store.get(hunt.id).active?
+  end
+
+  test "an uncertain write evicts cached booking advice before notification", %{hunt: hunt} do
+    start_supervised!(Cache)
+    Cache.put(:my_bookings, [], 60)
+    Process.put(:during_book, fn -> {:error, {:transport, :timeout}} end)
+    dispatch(hunt, "a", notify: fn _, _, _ -> send(self(), {:cache, Cache.get(:my_bookings)}) end)
+    assert_received {:cache, :miss}
   end
 
   test "a definite rejection releases the next candidate", %{hunt: hunt} do
@@ -380,6 +502,84 @@ defmodule Lacuna.HuntDispatchTest do
     refute Store.get(hunt.id).active?
   end
 
+  @thu ~D[2099-01-01]
+  @fri ~D[2099-01-02]
+
+  test "a malformed first tick cannot prime a false opening" do
+    start_supervised!(Lacuna.Bus)
+    Lacuna.Bus.subscribe()
+    assert {:error, {"f1", @thu, :invalid_availability}, failed} =
+             tick(%Poller{}, %{{"f1", @thu} => :bad})
+    assert {:ok, _} = tick(failed, %{{"f1", @thu} => :open})
+    refute_received {:lacuna_event, _}
+  end
+
+  test "one malformed cell discards the entire tick, not the last good baseline" do
+    start_supervised!(Lacuna.Bus)
+    Lacuna.Bus.subscribe()
+    cells = %{{"f1", @thu} => :open, {"f2", @fri} => :open}
+    {:ok, warm} = tick(%Poller{}, cells)
+    assert {:error, {"f2", @fri, :invalid_availability}, failed} =
+             tick(warm, %{{"f2", @fri} => :bad})
+    assert failed.snapshot == warm.snapshot
+    assert {:ok, _} = tick(failed, cells)
+    refute_received {:lacuna_event, _}
+  end
+
+  test "warm expansion baselines new cells but a real reopen dispatches", %{hunt: hunt} do
+    start_supervised!(Lacuna.Bus)
+    Lacuna.Bus.subscribe()
+    {:ok, _} = Store.deactivate(hunt.id)
+    {:ok, narrow} = Store.create_default()
+    {:ok, narrow} = Store.update(narrow.id, &%{&1 | weekdays: ["Thu"], times: []})
+    cells = %{{"f1", @thu} => :open, {"f1", @fri} => :open}
+    {:ok, warm} = tick(%Poller{}, cells)
+    assert {:ack, "Updated"} = callback(resume_button(hunt.id))
+    cells = Map.put(cells, {"f2", @thu}, :open)
+    {:ok, expanded} = tick(warm, cells)
+    assert_received {:lacuna_event, {:hunt_slot_opened, ^narrow, %{facility_id: "f2"}}}
+    {:ok, stable} = tick(expanded, cells)
+    refute_received {:lacuna_event, _}
+    {:ok, closed} = tick(stable, Map.delete(cells, {"f1", @fri}))
+    assert_received {:lacuna_event, {:hunt_slot_closed, _, %{date: @fri}}}
+    {:ok, _} = tick(closed, cells)
+    assert_received {:lacuna_event, {:hunt_slot_opened, resumed, %{date: @fri} = slot}}
+    refute_received {:lacuna_event, _}
+    assert resumed == Store.get(hunt.id)
+    dispatch(resumed, slot)
+    assert_received {:attempt, "f1"}
+    refute Store.get(hunt.id).active?
+  end
+
+  defp tick(state, cells) do
+    fetch = fn id, date ->
+      value = Map.get(cells, {id, date}, :closed)
+
+      {:ok,
+       %{
+         "facility_id" => id,
+         "is_facility_fixed_slot_based" => true,
+         "fixed_time_slots" => if(value == :closed, do: %{}, else: %{"a" => "18:00 - 19:00"}),
+         "booked_slots_on_date" => if(value == :bad, do: %{}, else: [])
+       }}
+    end
+
+    Poller.run_tick(state, today: @thu, fetch: fetch)
+  end
+
+  defmodule View do
+    def edit_detail(pid, id), do: send(pid, {:detail, id})
+  end
+
+  defp callback(data), do: Callbacks.dispatch_hunt(data, self(), View)
+
+  defp resume_button(id) do
+    rows = HuntsView.detail_markup(Store.get(id)).inline_keyboard
+    [data] = for row <- rows, %{text: "Resume", callback_data: data} <- row, do: data
+    assert byte_size(data) <= 64
+    data
+  end
+
   defp restart_store do
     stop_supervised!(Store)
     start_supervised!(Store)
@@ -400,7 +600,8 @@ defmodule Lacuna.HuntDispatchTest do
       end
     ]
 
-    Views.handle_hunt(hunt, slot(id), Keyword.merge(opts, overrides))
+    slot = if is_binary(id), do: slot(id), else: id
+    Views.handle_hunt(hunt, slot, Keyword.merge(opts, overrides))
   end
 
   defp slot(id) do

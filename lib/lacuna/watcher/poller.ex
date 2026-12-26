@@ -112,12 +112,15 @@ defmodule Lacuna.Watcher.Poller do
 
   ## Tick implementation
 
-  defp run_tick(%{snapshot: prev, bootstrapped?: bootstrapped} = s) do
+  @doc false
+  def run_tick(%{snapshot: prev, bootstrapped?: bootstrapped} = s, opts \\ []) do
     prefs = Config.load!()
     hunts = HuntStore.active()
+    today = Keyword.get_lazy(opts, :today, &Lacuna.Clock.local_today/0)
+    fetch = Keyword.get(opts, :fetch, &fetch_availability/2)
 
     with {:ok, courts} <- ensure_courts(),
-         {:ok, slots} <- fetch_all_slots(courts, prefs, hunts) do
+         {:ok, slots} <- fetch_all_slots(courts, prefs, hunts, today, fetch) do
       now = snapshot_for(hunts, slots)
 
       cond do
@@ -203,21 +206,19 @@ defmodule Lacuna.Watcher.Poller do
         do: date
   end
 
-  defp fetch_all_slots(courts, prefs, hunts) do
-    days = planned_dates(Lacuna.Clock.local_today(), prefs.poll.lookahead_days, hunts)
+  # Get a current session on every request: the preceding cell may have
+  # refreshed the cached login after a 401.
+  defp fetch_availability(id, date), do: API.facility_availability(Session.current!(), id, date)
+
+  defp fetch_all_slots(courts, prefs, hunts, today, fetch) do
+    days = planned_dates(today, prefs.poll.lookahead_days, hunts)
 
     pairs = for c <- courts, d <- days, do: {c, d}
 
     Enum.reduce_while(pairs, {:ok, []}, fn {court, date}, {:ok, acc} ->
       maybe_sleep_between_requests(prefs)
 
-      # Fetch the current session for each request. A previous request may
-      # have refreshed the cached login after a 401, and reusing the stale
-      # struct for the rest of the poll would otherwise trigger one re-login
-      # per court/date pair.
-      session = Session.current!()
-
-      case API.facility_availability(session, court.id, date) do
+      case fetch.(court.id, date) do
         {:ok, details} ->
           # facility_availability returns the facility_details map; ensure facility_id present
           details = Map.put_new(details, "facility_id", court.id)

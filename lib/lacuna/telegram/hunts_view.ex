@@ -112,7 +112,8 @@ defmodule Lacuna.Telegram.HuntsView do
     """
   end
 
-  defp detail_markup(hunt) do
+  @doc false
+  def detail_markup(hunt) do
     {label, action} = if hunt.active?, do: {"Pause", "pause"}, else: {"Resume", "resume"}
 
     %ExGram.Model.InlineKeyboardMarkup{
